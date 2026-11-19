@@ -972,7 +972,7 @@ async function openSubscriptionSettings(panel) {
   const dialog = document.createElement('dialog');
   dialog.className = 'subscription-dialog';
   dialog.innerHTML = `<form>
-    <h2>${quotaEscape(panel.vendor)} subscription</h2>
+    <h2>${quotaEscape(panel.account_alias ? `${panel.vendor.split(' · ')[0]} ${panel.account_alias}` : panel.vendor)} subscription</h2>
     <p>Enter what you pay. This is saved for your dashboard; nothing is sent to the provider.</p>
     <p class="subscription-plan"></p>
     <label>Monthly cost (USD)<input name="monthly_usd" type="number" min="0" step="0.01" required placeholder="e.g. 30"></label>
