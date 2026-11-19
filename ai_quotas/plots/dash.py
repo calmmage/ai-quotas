@@ -334,10 +334,12 @@ class DashHandler(SimpleHTTPRequestHandler):
                 saved_config = subscriptions.entry_for(subscriptions.load_config(), provider, plan)
                 if saved_config is None:
                     raise OSError("saved entry did not read back")
+                # The price this plan resolves to now: the form's immediate check.
+                applied = subscriptions.resolve(provider, plan or None)
             print(f"subscription saved {provider} plan={plan!r} ${saved_config['monthly_usd']:g}/month → {where}",
                   file=sys.stderr)
             self.server.settings_changed.set()
-            self._json(200, {"saved": True, "config": saved_config})
+            self._json(200, {"saved": True, "config": saved_config, "applied": applied})
         except (ValueError, TypeError, KeyError) as e:
             print(f"subscription save rejected: {e}", file=sys.stderr)
             self._json(400, {"error": str(e)})

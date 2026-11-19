@@ -118,6 +118,7 @@ def test_extra_account_plan_saves_its_own_price(tmp_path):
                     monthly_usd=125, regular_allocations=4, included_resets=0)
         code, result = request(url, body, info['token'])
         assert code == 200 and result['config']['plan'] == 'team+default_raven'
+        assert result['applied']['monthly_usd'] == 125  # the form's immediate check
         assert subscriptions.resolve('claude', 'team+default_raven')['monthly_usd'] == 125
         assert subscriptions.resolve('claude', 'max_20x')['monthly_usd'] == 200
         # Editing it again needs the team entry as `expected`, not the Max one.

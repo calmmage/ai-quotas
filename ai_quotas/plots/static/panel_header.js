@@ -967,12 +967,51 @@ function updateQuotaHeader(section, p, range) {
   });
 }
 
+function quotaPanelName(panel) {
+  return panel.account_alias ? `${panel.vendor.split(' · ')[0]} ${panel.account_alias}` : panel.vendor;
+}
+
+// After a saved price: the header line says "redrawing" until the plot shows
+// the new price; it turns into an error only if that never happens.
+async function quotaWatchSavedPrice(panel, payload, before, metaUrl) {
+  const live = document.getElementById('live');
+  const name = quotaPanelName(panel);
+  const say = (text, error) => {
+    if (!live || !live.lastElementChild) return;
+    live.hidden = false;
+    live.classList.toggle('error', !!error);
+    live.lastElementChild.textContent = text;
+  };
+  say(`${name} $${payload.monthly_usd} saved · redrawing…`);
+  window.quotaSettingsPending = true;
+  let shown;
+  try {
+    for (let attempt = 0; attempt < 90; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      const meta = await fetch(metaUrl, {cache:'no-store'}).then(r => r.json()).catch(() => ({}));
+      if (!meta.generated_at || meta.generated_at === before.generated_at) continue;
+      before.generated_at = meta.generated_at;
+      if (!window.quotaRefresh) { location.reload(); return; }
+      await window.quotaRefresh();
+      // A routine sample regen can land first, so keep waiting for the next one.
+      const fresh = ((window._quotaRawData || {}).panels || []).find(p => p.vendor === panel.vendor);
+      shown = fresh && fresh.subscription ? fresh.subscription.monthly_usd : null;
+      if (shown === payload.monthly_usd) return;
+    }
+    say(shown === undefined
+      ? `${name} price saved · plots not redrawn yet, reload shortly`
+      : `${name} $${payload.monthly_usd} saved, plot shows ${shown == null ? 'no price' : '$' + shown} · check dash log`, true);
+  } catch (_) {
+    say(`${name} price saved · reload to see it`, true);
+  } finally { window.quotaSettingsPending = false; }
+}
+
 async function openSubscriptionSettings(panel) {
   const sub = panel.subscription;
   const dialog = document.createElement('dialog');
   dialog.className = 'subscription-dialog';
   dialog.innerHTML = `<form>
-    <h2>${quotaEscape(panel.account_alias ? `${panel.vendor.split(' · ')[0]} ${panel.account_alias}` : panel.vendor)} subscription</h2>
+    <h2>${quotaEscape(quotaPanelName(panel))} subscription</h2>
     <p>Enter what you pay. This is saved for your dashboard; nothing is sent to the provider.</p>
     <p class="subscription-plan"></p>
     <label>Monthly cost (USD)<input name="monthly_usd" type="number" min="0" step="0.01" required placeholder="e.g. 30"></label>
@@ -1073,31 +1112,18 @@ async function openSubscriptionSettings(panel) {
       // against that saved version, not the config from opening the form.
       current.entry = result.config || Object.fromEntries(
         ['plan','monthly_usd','regular_allocations','included_resets'].map(k => [k, payload[k]]));
-      status.textContent = 'Saved. Updating the plots…';
-      window.quotaSettingsPending = true;
-      let shown;
-      for (let attempt=0; attempt<45; attempt++) {
-        await new Promise(resolve=>setTimeout(resolve,1000));
-        const meta = await fetch(metaUrl, {cache:'no-store'}).then(r=>r.json()).catch(()=>({}));
-        if (meta.generated_at && meta.generated_at !== before.generated_at) {
-          before.generated_at = meta.generated_at;
-          // the page refreshes its data in place; a reload is only the fallback
-          if (!window.quotaRefresh) { location.reload(); return; }
-          await window.quotaRefresh();
-          // Check the plotted price, not just the save: a save that landed on
-          // another plan's entry used to look like success here. A routine
-          // sample regen can land first, so keep waiting for the next one.
-          const fresh = ((window._quotaRawData || {}).panels || []).find(p => p.vendor === panel.vendor);
-          shown = fresh && fresh.subscription ? fresh.subscription.monthly_usd : null;
-          if (shown === payload.monthly_usd) { dialog.close(); return; }
-        }
+      // The server reports the price this plan resolves to after the save:
+      // that is the check. The redraw takes ~15 s, so it runs after closing.
+      const applied = result.applied ? result.applied.monthly_usd : payload.monthly_usd;
+      if (applied !== payload.monthly_usd) {
+        status.textContent = `Saved, but ${payload.plan || 'this plan'} now resolves to ${applied == null ? 'no price' : '$' + applied}. Check the dash log.`;
+        return;
       }
-      status.textContent = shown === undefined
-        ? 'Saved. The renderer has not finished updating. Reload this dashboard shortly.'
-        : `Saved $${payload.monthly_usd} for ${payload.plan || 'this provider'}, but the plot still shows ${shown == null ? 'no price' : '$' + shown}. Check the dash log.`;
+      dialog.close();
+      quotaWatchSavedPrice(panel, payload, before, metaUrl);
     } catch (error) {
-      status.textContent = persisted ? 'Saved. Plots could not refresh. Reload this dashboard to see the updated price.' : error.message;
-    } finally { window.quotaSettingsPending = false; save.disabled = false; }
+      status.textContent = persisted ? 'Saved. Reload this dashboard to see the updated price.' : error.message;
+    } finally { save.disabled = false; }
   };
   // Keep the reported plan from the server but preserve edits during loading.
 }
