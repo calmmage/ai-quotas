@@ -42,11 +42,11 @@ console.log(JSON.stringify({none: view('none'), provider: view('provider'), all:
     assert out["untouched"] == "[90,80]"  # readings stay as measured; only the axis grows
 
 
-def test_account_labels_merge_config_then_env(tmp_path, monkeypatch):
+def test_account_labels_config_wins_over_env(tmp_path, monkeypatch):
     from ai_quotas.plots import generate
 
     cfg = tmp_path / "config.toml"
     cfg.write_text('[account_labels]\n"Main@X.com" = "main"\n"work@x.com" = "work"\n')
     monkeypatch.setenv("AI_QUOTAS_CONFIG", str(cfg))
-    monkeypatch.setenv("AI_QUOTAS_ACCOUNT_LABELS_JSON", json.dumps({"work@x.com": "office"}))
-    assert generate.account_labels() == {"main@x.com": "main", "work@x.com": "office"}
+    monkeypatch.setenv("AI_QUOTAS_ACCOUNT_LABELS_JSON", json.dumps({"main@x.com": "personal", "old@x.com": "old"}))
+    assert generate.account_labels() == {"main@x.com": "main", "work@x.com": "work", "old@x.com": "old"}

@@ -186,16 +186,14 @@ def _local(ts: datetime) -> datetime:
 
 
 def account_labels() -> dict[str, str]:
-    """Short account names: config ``[account_labels]``, then the env JSON per login."""
-    labels = config.account_labels()
+    """Short account names: the older env JSON, overridden per login by config ``[account_labels]``."""
     try:
         env = json.loads(env_or_dotenv("AI_QUOTAS_ACCOUNT_LABELS_JSON") or "{}")
     except (ValueError, TypeError):
         env = {}
-    if isinstance(env, dict):
-        labels.update({str(k).strip().lower(): v.strip() for k, v in env.items()
-                       if isinstance(v, str) and v.strip()})
-    return labels
+    labels = {str(k).strip().lower(): v.strip() for k, v in env.items()
+              if isinstance(v, str) and v.strip()} if isinstance(env, dict) else {}
+    return {**labels, **config.account_labels()}
 
 
 def _register(name: str, path: Path, note: str) -> None:

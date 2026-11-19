@@ -28,7 +28,7 @@ only use env vars keep working unchanged. Precedence: env > file > default.
     [subscription_plans.agy]  # user-confirmed billing, separate from quota tier
     "me@example.com" = "Google AI Pro"
 
-    [account_labels]          # short names on plots (merged with AI_QUOTAS_ACCOUNT_LABELS_JSON)
+    [account_labels]          # short names on plots (win over AI_QUOTAS_ACCOUNT_LABELS_JSON)
     "me@example.com" = "main"
 
     [healthchecks]
