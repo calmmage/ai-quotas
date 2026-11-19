@@ -696,7 +696,9 @@ function quotaAccountsForVendor(vendorOrProvider) {
   }
   return accounts;
 }
+// The owner's short label ("main", "work") when set; otherwise the login's name part.
 function quotaAccountUsername(p) {
+  if (p && p.account_alias) return p.account_alias;
   const acct = (p.source && p.source.account) || p.account;
   if (!acct) return '';
   return acct.split('@')[0];

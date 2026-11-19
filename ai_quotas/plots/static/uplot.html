@@ -282,19 +282,20 @@ function makeDraws(chart) {
   }));
   function drawGrid(u){
     const ctx=u.ctx, {left,top,width,height}=u.bbox;
-    const maxY=chart.panel.stacked ? chart.panel.stack_capacity*100 : 100;
+    const maxY=chart.panel.stacked ? chart.panel.stack_capacity*100 : quotaScaleTop(chart.panel);
     const vline=(t,color,lw)=>{ const x=u.valToPos(t,'x',true); if (x<left||x>left+width) return;
       ctx.strokeStyle=color; ctx.lineWidth=lw; ctx.beginPath(); ctx.moveTo(x,top); ctx.lineTo(x,top+height); ctx.stroke(); };
     const hline=(v,color,lw)=>{ const y=u.valToPos(v,'y',true);
       ctx.strokeStyle=color; ctx.lineWidth=lw; ctx.beginPath(); ctx.moveTo(left,y); ctx.lineTo(left+width,y); ctx.stroke(); };
     ctx.save();
-    for (let v=maxY/20; v<maxY; v+=maxY/20) { if (v%20===0) continue; hline(v, '#242832', 0.5); }
-    for (let v=0; v<=maxY; v+=maxY/5) { hline(v, '#343a46', 0.8); }
+    for (let i=1; i<20; i++) { if (i%4===0) continue; hline(maxY*i/20, '#242832', 0.5); }
+    for (let i=0; i<=5; i++) { hline(maxY*i/5, '#343a46', 0.8); }
     const [xmin,xmax]=[u.scales.x.min, u.scales.x.max];
     const axis=timeAxis(xmin, xmax, u.width);
     axis.minors.forEach(t => vline(t, '#242832', 0.5));
     axis.majors.forEach(t => vline(t, '#565f70', 1.4));
     ctx.restore();
+    quotaScaleDrawCeiling(u, chart.panel);
   }
   function drawBurnTicks(u){
     const burnTicks = chart.panel.burn_ticks;
@@ -622,6 +623,12 @@ function makePlot(chart, width, height) {
       }],
     },
   };
+  if (chart.panel.plot_scale) {
+    opts.axes[1].label=quotaScaleAxisLabel(chart.panel);
+    opts.axes[1].splits=()=>quotaScaleTicks(chart.panel);
+    opts.axes[1].values=(u,vals)=>vals.map(v=>quotaScaleTickText(chart.panel,v));
+    opts.scales.y.range=[-2*quotaScaleTop(chart.panel)/100,quotaScaleTop(chart.panel)*1.02];
+  }
   if (chart.panel.stacked) {
     opts.bands=chart.panel.series.slice(1).map((s,i)=>({series:[i+2,i+1],fill:mixHex(s.color,'#151821',s.stack_stale?.12:.32)}));
     opts.hooks.drawClear=opts.hooks.drawClear.filter(fn=>![draws.drawBurnTicks,draws.drawBudget,draws.drawInferred].includes(fn));
@@ -727,10 +734,11 @@ function fillPanel(c, p) {
     p.budget.filter((b, i, all) => all.findIndex(x => x.label === b.label) === i).map(b =>
     `<span title="${esc(b.tooltip || b.label)}"><i style="background:repeating-linear-gradient(90deg,#7c838f 0 4px,transparent 4px 7px)"></i>${esc(b.label === 'Budget to scheduled reset' ? 'Budget' : b.label)}</span>`).join('') +
     (p.inferred || []).map(b =>
-    `<span><i style="background:repeating-linear-gradient(90deg,${b.color||'#7c838f'} 0 2px,transparent 2px 5px)"></i>${esc(b.label === 'Budget to scheduled reset' ? 'Budget' : b.label)}</span>`).join('');
+    `<span><i style="background:repeating-linear-gradient(90deg,${b.color||'#7c838f'} 0 2px,transparent 2px 5px)"></i>${esc(b.label === 'Budget to scheduled reset' ? 'Budget' : b.label)}</span>`).join('') +
+    quotaScaleLegend(p);
   if (c.legend.innerHTML !== legendHtml) c.legend.innerHTML = legendHtml;
 
-  const sig = p.series.map(s => `${s.label}|${s.color}|${isDim(s)}`).join(',');
+  const sig = p.series.map(s => `${s.label}|${s.color}|${isDim(s)}`).join(',') + '|' + JSON.stringify(p.plot_scale || null);
   if (c.u && c.sig !== sig) { c.u.destroy(); c.u = null; }
   c.sig = sig;
   if (c.u) c.u.setData(alignData(p.series), false);
@@ -796,7 +804,7 @@ function render(data) {
   if (typeof uPlot === 'undefined') { showError('chart library did not load'); return; }
   window._quotaRawData = data;
   quotaNavigationUpdate(data);
-  data = {...data, panels:quotaStackedPanels(data)};
+  data = {...data, panels:quotaScalePanels(quotaStackedPanels(data), data.panels)};
   window._quotaPanels = data.panels;
   const visible = syncVisible(data.panels);
   range.setBounds(quotaStackedShowStacks ? boundsFromPanels(quotaGooglePanels(window._quotaRawData.panels).filter(isConfiguredPanel)) : boundsFromPanels(visible));
@@ -866,6 +874,7 @@ function boot() {
   poller.start().catch(err => showError(`data unavailable · ${err && err.message || err}`));
 }
 __STACKED_JS__
+__SCALED_JS__
 __NAVIGATION_JS__
 boot();
 </script></body></html>

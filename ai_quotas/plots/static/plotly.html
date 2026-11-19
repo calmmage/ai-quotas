@@ -279,6 +279,17 @@ function buildFigure(p, width, height, plotHeight) {
       fillcolor:'rgba(150,165,180,.1)',line:{width:0},layer:'above'});
   });
   const annotations = [];
+  // Scaled account plot: 100 on the axis is the reference plan; hatch above this plan.
+  const k = quotaScaleTop(p) / 100;
+  if (p.plot_scale && (quotaScaleShrunk(p) || p.plot_scale.source === 'assumed')) {
+    const color = quotaScaleCeilingColor(p);
+    if (quotaScaleShrunk(p)) shapes.push({type:'rect', xref:'paper', x0:0, x1:1, y0:100, y1:102*k,
+      fillcolor:'rgba(150,165,180,.12)', line:{width:0}, layer:'below'});
+    shapes.push({type:'line', xref:'paper', x0:0, x1:1, y0:100, y1:100,
+      line:{color, width:1.2, dash:p.plot_scale.source === 'assumed' ? 'dash' : 'solid'}});
+    annotations.push({xref:'paper', x:1, y:100, xanchor:'right', yanchor:'bottom', showarrow:false,
+      text:esc(quotaScaleCeilingText(p)), hovertext:esc(quotaScaleTooltip(p)), font:{size:11, color}});
+  }
   const minPx = days > 20 ? 6 : 3;
   const px = t => (vmax === vmin) ? 0 : (t - vmin) / (vmax - vmin) * width;
   (p.inferred || []).forEach(b => (b.segs || []).forEach(seg => {
@@ -354,7 +365,7 @@ function buildFigure(p, width, height, plotHeight) {
     traces.push({
       x: [x],
       // the pill's middle, in axis units (range -2..102)
-      y: [r.stack_bounds?r.stack_bounds[0]+p.stack_capacity*100*13/plotH:-2+104*(pillBottom(i)+11)/plotH],
+      y: [r.stack_bounds?r.stack_bounds[0]+p.stack_capacity*100*13/plotH:k*(-2+104*(pillBottom(i)+11)/plotH)],
       mode: 'markers+text',
       text: [pill],
       textposition: 'middle right',
@@ -385,12 +396,13 @@ function buildFigure(p, width, height, plotHeight) {
       margin: { t: 28, l: 48, r: 14, b: 44 },
       dragmode: false,
       yaxis: {
-        title: { text: p.stacked ? 'weighted quota' : '% remaining', font: { size: 11 } },
-        range: p.stacked ? [-p.stack_capacity,p.stack_capacity*101] : [-2,102],
+        title: { text: p.stacked ? 'weighted quota' : p.plot_scale ? quotaScaleAxisLabel(p) : '% remaining', font: { size: 11 } },
+        range: p.stacked ? [-p.stack_capacity,p.stack_capacity*101] : [-2*k,102*k],
         fixedrange: true,
         showgrid: true, gridcolor: '#D6D6CE', gridwidth: 0.8, dtick: 20,
-        minor: { showgrid: true, gridcolor: '#E8E8E2', gridwidth: 0.5, dtick: 5 },
-        tickvals:p.stacked?quotaStackedTicks(p):undefined, ticktext:p.stacked?quotaStackedTicks(p).map(quotaStackedUnit):undefined, zeroline: false,
+        minor: { showgrid: true, gridcolor: '#E8E8E2', gridwidth: 0.5, dtick: 5*k },
+        tickvals:p.stacked?quotaStackedTicks(p):p.plot_scale?quotaScaleTicks(p):undefined,
+        ticktext:p.stacked?quotaStackedTicks(p).map(quotaStackedUnit):p.plot_scale?quotaScaleTicks(p).map(v=>quotaScaleTickText(p,v)):undefined, zeroline: false,
       },
       yaxis2: { overlaying: 'y', range: [0, tokenMax / 0.22], visible: false, fixedrange: true },
       xaxis: Object.assign({
@@ -621,7 +633,7 @@ function syncVisible(panels) {
 function render(data) {
   window._quotaRawData = data;
   quotaNavigationUpdate(data);
-  data = {...data, panels:quotaStackedPanels(data)};
+  data = {...data, panels:quotaScalePanels(quotaStackedPanels(data), data.panels)};
   window._quotaPanels = data.panels;
   const visible = syncVisible(data.panels);
   range.setBounds(quotaStackedShowStacks ? boundsFromPanels(quotaGooglePanels(window._quotaRawData.panels).filter(isConfiguredPanel)) : boundsFromPanels(visible));
@@ -689,6 +701,7 @@ function boot() {
   poller.start().catch(err => showError(`data unavailable · ${err && err.message || err}`));
 }
 __STACKED_JS__
+__SCALED_JS__
 __NAVIGATION_JS__
 boot();
 </script></body></html>

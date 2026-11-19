@@ -24,7 +24,7 @@ from ai_quotas.boosts import boost_badge, boost_states
 from ai_quotas.paths import samples_path
 from ai_quotas.storage import load_boosts
 from ai_quotas.storage import load_reset_credits
-from ai_quotas import subscriptions, api_tracking
+from ai_quotas import config, subscriptions, api_tracking
 from ai_quotas.notify import env_or_dotenv
 from ai_quotas.reset_credits import latest_probe, summarize, usable_credits, burn_relaxation
 from ai_quotas.plots.prep import (
@@ -105,6 +105,7 @@ LAYOUT_JS = _static("layout.js")
 LAYOUT_CSS = _static("layout.css")
 VIEW_MODE_JS = _static("view_mode.js")
 STACKED_JS = _static("stacked.js")
+SCALED_JS = _static("scaled.js")
 NAVIGATION_JS = _static("navigation.js")
 NAVIGATION_CSS = _static("navigation.css")
 
@@ -116,7 +117,7 @@ _SHELL_SOURCES = (
     "plotly.html", "uplot.html", "time_axis.js", "theme.js",
     "panel_header.js", "panel_header.css", "live_refresh.js",
     "range_nav.js", "range_nav.css", "layout.js", "layout.css", "view_mode.js",
-    "stacked.js", "navigation.js", "navigation.css",
+    "stacked.js", "scaled.js", "navigation.js", "navigation.css",
 )
 
 
@@ -174,6 +175,7 @@ def _shell_mapping() -> dict[str, str]:
         "__LAYOUT_CSS__": LAYOUT_CSS,
         "__VIEW_MODE_JS__": VIEW_MODE_JS,
         "__STACKED_JS__": STACKED_JS,
+        "__SCALED_JS__": SCALED_JS,
         "__NAVIGATION_JS__": NAVIGATION_JS,
         "__NAVIGATION_CSS__": NAVIGATION_CSS,
     }
@@ -181,6 +183,19 @@ def _shell_mapping() -> dict[str, str]:
 
 def _local(ts: datetime) -> datetime:
     return ts.astimezone(local_tz())
+
+
+def account_labels() -> dict[str, str]:
+    """Short account names: config ``[account_labels]``, then the env JSON per login."""
+    labels = config.account_labels()
+    try:
+        env = json.loads(env_or_dotenv("AI_QUOTAS_ACCOUNT_LABELS_JSON") or "{}")
+    except (ValueError, TypeError):
+        env = {}
+    if isinstance(env, dict):
+        labels.update({str(k).strip().lower(): v.strip() for k, v in env.items()
+                       if isinstance(v, str) and v.strip()})
+    return labels
 
 
 def _register(name: str, path: Path, note: str) -> None:
@@ -940,17 +955,15 @@ def _vendor_panel_payload(
     credit_block = summarize(credit_rows).get(provider, {})
     window = ACCOUNT_SERIES_BASE.get(primary, primary).split(" ")[-1].lower()
     usable = usable_credits(credit_rows, provider, window)
-    try:
-        aliases = json.loads(env_or_dotenv("AI_QUOTAS_ACCOUNT_LABELS_JSON") or "{}")
-    except (ValueError, TypeError):
-        aliases = {}
     account = ACCOUNT_VENDOR_ACCOUNT.get(vendor) or (source or {}).get("account")
-    account_label = aliases.get(account) if isinstance(aliases, dict) else None
-    if not isinstance(account_label, str):
-        account_label = "personal" if not ACCOUNT_VENDOR_ACCOUNT.get(vendor) else (account or "unknown").split("@")[0]
+    account_alias = account_labels().get((account or "").lower())
+    account_label = account_alias or (
+        "personal" if not ACCOUNT_VENDOR_ACCOUNT.get(vendor) else (account or "unknown").split("@")[0])
     return {
         "vendor": vendor,
         "account_label": account_label,
+        # Set by the owner ([account_labels] / AI_QUOTAS_ACCOUNT_LABELS_JSON); the header shows it.
+        "account_alias": account_alias,
         "provider": provider,
         "model_limits": _agy_panel_observations(df, vendor, caps=True),
         "argon_quota": _agy_argon_quota(df, vendor),

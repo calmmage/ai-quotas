@@ -28,6 +28,9 @@ only use env vars keep working unchanged. Precedence: env > file > default.
     [subscription_plans.agy]  # user-confirmed billing, separate from quota tier
     "me@example.com" = "Google AI Pro"
 
+    [account_labels]          # short names on plots (merged with AI_QUOTAS_ACCOUNT_LABELS_JSON)
+    "me@example.com" = "main"
+
     [healthchecks]
     slug_prefix = "ai-quotas-"   # per-login check: ai-quotas-claude-work
 
@@ -167,6 +170,12 @@ def ingest_sources() -> list[IngestSource]:
 
 def account_pin(provider: str) -> str | None:
     return _text(section("accounts").get(provider))
+
+
+def account_labels() -> dict[str, str]:
+    """Display names by login (lowercase): ``{"me@example.com": "main"}``."""
+    return {k.strip().lower(): v for k, raw in section("account_labels").items()
+            if isinstance(k, str) and (v := _text(raw))}
 
 
 _DURATION = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)

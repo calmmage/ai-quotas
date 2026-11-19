@@ -37,6 +37,6 @@ protection. The cloud serves a read-only snapshot and opens the configured
 `AI_QUOTAS_SETTINGS_URL` editor for changes. Existing keys remain owned by the
 vault; the dashboard stores only variable names and masked fingerprints.
 
-Optional `AI_QUOTAS_ACCOUNT_LABELS_JSON` supplies non-secret display aliases.
+Optional display aliases: `[account_labels]` in the node config, or `AI_QUOTAS_ACCOUNT_LABELS_JSON` (wins per login).
 The renderer's Stack accounts preference and editable account weights stay in
 browser-local settings, shared between day and night.
