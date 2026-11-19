@@ -54,7 +54,7 @@ def test_save_unknown_plan_persists_without_changing_other_provider(settings_ser
     assert info['providers']['grok']['monthly_usd'] is None
     code, result = request(url, payload(), info['token'])
     assert code == 200 and result['saved']
-    assert result['config'] == subscriptions.load_config()['grok']
+    assert result['config'] == subscriptions.entry_for(subscriptions.load_config(), 'grok', None)
     assert server.settings_changed.is_set()
     assert subscriptions.resolve('grok', None)['monthly_usd'] == 30
     assert subscriptions.allocation_value(subscriptions.resolve('codex', 'pro'), 168) == 40
@@ -96,3 +96,41 @@ def test_environment_override_is_explicitly_read_only(settings_server, monkeypat
     assert info['writable'] is False
     assert request(url, payload(), info['token'])[0] == 400
     assert not subscriptions.config_path().exists()
+
+
+def test_extra_account_plan_saves_its_own_price(tmp_path):
+    """Petr, 19 Nov 2026: "The 'set cost' feature didn't go through." Set cost on
+    the work account (Claude Team) wrote the main account's Max price instead."""
+    (tmp_path / 'subscriptions-view.json').write_text(json.dumps({
+        'claude': {**subscriptions.resolve('claude', 'max_20x'), 'plans': ['max_20x', 'team+default_raven'],
+                   'window_hours': 168},
+    }))
+    subscriptions.configure('claude', 'max_20x', 200, 4, 0)
+    server = make_server(tmp_path, 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f'http://127.0.0.1:{server.server_port}/api/subscriptions'
+    try:
+        _, info = request(url)
+        team = info['providers']['claude']['by_plan']['team+default_raven']
+        assert team['monthly_usd'] is None and team['entry'] is None
+        body = dict(provider='claude', plan='team+default_raven', expected=team['entry'],
+                    monthly_usd=125, regular_allocations=4, included_resets=0)
+        code, result = request(url, body, info['token'])
+        assert code == 200 and result['config']['plan'] == 'team+default_raven'
+        assert subscriptions.resolve('claude', 'team+default_raven')['monthly_usd'] == 125
+        assert subscriptions.resolve('claude', 'max_20x')['monthly_usd'] == 200
+        # Editing it again needs the team entry as `expected`, not the Max one.
+        stale = {**body, 'expected': None, 'monthly_usd': 100}
+        assert request(url, stale, info['token'])[0] == 409
+        again = {**body, 'expected': request(url)[1]['providers']['claude']['by_plan']['team+default_raven']['entry'],
+                 'monthly_usd': 100}
+        assert request(url, again, info['token'])[0] == 200
+        assert subscriptions.resolve('claude', 'team+default_raven')['monthly_usd'] == 100
+        assert len(subscriptions.entries(subscriptions.load_config(), 'claude')) == 2
+        # A plan no account reports is still refused.
+        assert request(url, {**body, 'plan': 'enterprise'}, info['token'])[0] == 409
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(3)

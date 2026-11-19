@@ -1261,10 +1261,17 @@ def generate_plots(
     df.attrs["credit_rows"] = credit_rows
     boosts = _load_boost_states(samples)
     views = {}
+    now = datetime.now().astimezone()
+    shown = df["vendor"].dropna().unique().tolist() if "vendor" in df else []
     for vendor in VENDORS:
         provider = _VENDOR_PROVIDER.get(vendor, vendor.lower())
-        plan = plan_at(df, vendor, datetime.now().astimezone())
+        plan = plan_at(df, vendor, now)
+        # Every plan an account of this provider reports now: "Set cost" on an
+        # extra account (a work Team seat) saves that account's plan.
+        plans = [p for v in [vendor, *sorted(v for v in shown if v != vendor and base_vendor(v) == vendor)]
+                 if (p := plan_at(df, v, now))]
         views[provider] = {**subscriptions.resolve(provider, plan),
+                           "plans": list(dict.fromkeys(plans)),
                            "window_hours": WINDOW_HOURS.get(PRIMARY_SERIES.get(vendor), 168)}
     view_path = out_root / "subscriptions-view.json"
     view_temp = view_path.with_suffix(".tmp")

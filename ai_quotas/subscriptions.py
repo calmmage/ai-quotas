@@ -3,6 +3,8 @@
 The provider's plan label is not an invoice. Ambiguous tiers stay unpriced.
 User overrides accept AI_QUOTAS_SUBSCRIPTIONS_JSON (environment or ~/.env),
 or <data_dir>/subscriptions.json / an explicit AI_QUOTAS_SUBSCRIPTIONS file.
+Each provider holds one entry, or a list of entries when accounts on that
+provider report different plans (e.g. a personal Max and a work Team seat).
 Prices are USD monthly list-price estimates, checked 07 Sep 2026:
 https://learn.chatgpt.com/docs/pricing
 https://support.claude.com/en/articles/11049762-choose-a-claude-plan
@@ -84,12 +86,25 @@ def normalize_plan(plan: Any) -> str:
     return str(plan or "").strip().lower().replace("chatgpt ", "").replace(" ", "_").replace("-", "_")
 
 
+def entries(config: dict, provider: str) -> list[dict]:
+    """All saved entries for a provider: one dict (older files) or a list."""
+    raw = config.get(provider)
+    items = raw if isinstance(raw, list) else [raw]
+    return [e for e in items if isinstance(e, dict)]
+
+
+def entry_for(config: dict, provider: str, plan: str | None) -> dict | None:
+    """The saved entry for exactly this reported plan, if any."""
+    key = normalize_plan(plan)
+    return next((e for e in entries(config, provider) if normalize_plan(e.get("plan")) == key), None)
+
+
 def resolve(provider: str, plan: str | None, config: dict | None = None) -> dict:
     config = load_config() if config is None else config
     key = normalize_plan(plan)
     result = {"plan": plan or None, "label": plan or "Plan not reported", "monthly_usd": None,
               "regular_allocations": None, "included_resets": 0.0, "source": "unknown"}
-    entry = config.get(provider)
+    entry = entry_for(config, provider, plan)
     catalog_price: float | None = None
     catalog_label: str | None = None
     if provider == "claude":
@@ -145,7 +160,7 @@ def resolve(provider: str, plan: str | None, config: dict | None = None) -> dict
 
     # Bind an override to the reported tier so upgrades/downgrades do not
     # silently inherit a price from a different plan.
-    if isinstance(entry, dict) and normalize_plan(entry.get("plan")) == key:
+    if entry is not None:
         override_label = entry.get("label") or catalog_label or (plan if plan else "Configured subscription")
         result.update(
             monthly_usd=_number(entry["monthly_usd"]),
@@ -187,7 +202,9 @@ def configure(provider: str, plan: str, monthly_usd: float, regular_allocations:
     entry = {"plan": plan, "monthly_usd": monthly_usd, "regular_allocations": regular_allocations,
              "included_resets": included_resets}
     resolve(provider, plan, {provider: entry})  # validate before writing
-    providers[provider] = entry
+    # Replace only this plan's entry; other accounts' plans keep their prices.
+    kept = [e for e in entries(providers, provider) if normalize_plan(e.get("plan")) != normalize_plan(plan)]
+    providers[provider] = [*kept, entry] if kept else entry
     if not os.environ.get("AI_QUOTAS_SUBSCRIPTIONS") and dotenv_config() is not None:
         return save_dotenv(providers)
     path = config_path()

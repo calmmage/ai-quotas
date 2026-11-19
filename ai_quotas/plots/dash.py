@@ -99,7 +99,12 @@ class DashHandler(SimpleHTTPRequestHandler):
             try:
                 with self.server.settings_lock:
                     config = subscriptions.load_config()
-                    views = {provider: {**view, **subscriptions.resolve(provider, view.get("plan"), config)}
+                    views = {provider: {**view, **subscriptions.resolve(provider, view.get("plan"), config),
+                                        "entry": subscriptions.entry_for(config, provider, view.get("plan")),
+                                        # Per reported plan: the form for a work account edits its own plan.
+                                        "by_plan": {plan: {**subscriptions.resolve(provider, plan, config),
+                                                           "entry": subscriptions.entry_for(config, provider, plan)}
+                                                    for plan in self._reported_plans(view)}}
                              for provider, view in self._subscription_views().items()}
                     self._json(200, {"token": self.server.settings_token,
                                      "providers": views,
@@ -161,6 +166,12 @@ class DashHandler(SimpleHTTPRequestHandler):
 
     def _subscription_views(self):
         return json.loads((Path(self.directory) / "subscriptions-view.json").read_text())
+
+    @staticmethod
+    def _reported_plans(view: dict) -> list[str]:
+        """Plans accounts of one provider report now; the primary's first."""
+        plans = [view.get("plan"), *(view.get("plans") or [])]
+        return list(dict.fromkeys(p for p in plans if isinstance(p, str) and p))
 
     def _json(self, status, payload):
         body = json.dumps(payload).encode()
@@ -308,18 +319,30 @@ class DashHandler(SimpleHTTPRequestHandler):
                 views = self._subscription_views()
                 if not isinstance(provider, str) or provider not in views:
                     raise ValueError("Unknown provider")
-                plan = views[provider].get("plan") or ""
-                if data.get("plan") != plan or data.get("expected") != subscriptions.load_config().get(provider):
+                plan = data.get("plan") or ""
+                reported = self._reported_plans(views[provider])
+                known = plan in reported or (not plan and not views[provider].get("plan"))
+                expected = subscriptions.entry_for(subscriptions.load_config(), provider, plan)
+                if not known or data.get("expected") != expected:
+                    print(f"subscription save refused {provider} plan={plan!r} "
+                          f"(reported {reported}, saved entry changed: {data.get('expected') != expected})",
+                          file=sys.stderr)
                     self._json(409, {"error": "Settings or reported plan changed. Close and reopen this form."})
                     return
-                subscriptions.configure(provider, plan, data.get("monthly_usd"),
-                                        data.get("regular_allocations"), data.get("included_resets"))
-                saved_config = subscriptions.load_config()[provider]
+                where = subscriptions.configure(provider, plan, data.get("monthly_usd"),
+                                                data.get("regular_allocations"), data.get("included_resets"))
+                saved_config = subscriptions.entry_for(subscriptions.load_config(), provider, plan)
+                if saved_config is None:
+                    raise OSError("saved entry did not read back")
+            print(f"subscription saved {provider} plan={plan!r} ${saved_config['monthly_usd']:g}/month → {where}",
+                  file=sys.stderr)
             self.server.settings_changed.set()
             self._json(200, {"saved": True, "config": saved_config})
         except (ValueError, TypeError, KeyError) as e:
+            print(f"subscription save rejected: {e}", file=sys.stderr)
             self._json(400, {"error": str(e)})
-        except OSError:
+        except OSError as e:
+            print(f"subscription save failed: {e}", file=sys.stderr)
             self._json(500, {"error": "Could not save subscription settings. Check configuration file permissions."})
 
     def log_message(self, fmt: str, *args) -> None:

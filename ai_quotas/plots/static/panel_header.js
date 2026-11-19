@@ -1006,7 +1006,8 @@ async function openSubscriptionSettings(panel) {
     field('monthly_usd').value = current.monthly_usd == null ? '' : current.monthly_usd;
     field('regular_allocations').value = current.regular_allocations || 720 / (current.window_hours || sub.window_hours);
     field('included_resets').value = current.included_resets || 0;
-    dialog.querySelector('.subscription-plan').textContent = current.plan ? `Reported plan: ${current.plan}. These settings apply to this plan.` : 'The provider does not report a plan. Update this setting if you change subscriptions.';
+    const who = panel.account ? `${panel.account_alias || panel.account} account · ` : '';
+    dialog.querySelector('.subscription-plan').textContent = current.plan ? `${who}reported plan: ${current.plan}. These settings apply to this plan.` : 'The provider does not report a plan. Update this setting if you change subscriptions.';
     preview();
   }
   fill();
@@ -1021,13 +1022,20 @@ async function openSubscriptionSettings(panel) {
     if (!response.ok) throw Error('unavailable');
     api = await response.json();
     if (!api.providers || !api.token || !api.providers[sub.provider]) throw Error('unavailable');
-    current = api.providers[sub.provider];
-    // Do not overwrite input typed while the request was in flight.
-    if (!form.dataset.edited) fill();
+    // This panel's own plan: an extra account (work Team seat) has its own price.
+    const view = api.providers[sub.provider];
+    const own = sub.plan ? (view.by_plan || {})[sub.plan] : (view.plan ? null : view);
+    if (own) {
+      current = own;
+      // Do not overwrite input typed while the request was in flight.
+      if (!form.dataset.edited) fill();
+    }
     if (!api.writable) {
       status.textContent = 'Settings are supplied by the server environment. Update AI_QUOTAS_SUBSCRIPTIONS_JSON there to change the price.';
+    } else if (!own) {
+      status.textContent = 'This account reports a different plan now. Reload the dashboard, then set the cost.';
     } else {
-      status.textContent = current.monthly_usd == null ? 'Price not reported. Enter your subscription cost above.' : 'Saved for this provider and reported plan.';
+      status.textContent = current.monthly_usd == null ? 'Price not reported. Enter your subscription cost above.' : 'Saved for this reported plan.';
       save.disabled = false;
     }
   } catch (_) {
@@ -1050,7 +1058,7 @@ async function openSubscriptionSettings(panel) {
     event.preventDefault();
     if (save.disabled || !form.reportValidity()) return;
     save.disabled = true;
-    const payload = {provider:sub.provider, plan:current.plan || '', expected:api.config[sub.provider] || null};
+    const payload = {provider:sub.provider, plan:current.plan || '', expected:current.entry || null};
     for (const name of ['monthly_usd','regular_allocations','included_resets']) payload[name] = Number(field(name).value);
     status.textContent = 'Saving…';
     let persisted = false;
@@ -1063,20 +1071,30 @@ async function openSubscriptionSettings(panel) {
       persisted = true;
       // A saved price survives a failed render. The next edit must compare
       // against that saved version, not the config from opening the form.
-      api.config[sub.provider] = result.config || Object.fromEntries(
+      current.entry = result.config || Object.fromEntries(
         ['plan','monthly_usd','regular_allocations','included_resets'].map(k => [k, payload[k]]));
       status.textContent = 'Saved. Updating the plots…';
       window.quotaSettingsPending = true;
-      for (let attempt=0; attempt<30; attempt++) {
+      let shown;
+      for (let attempt=0; attempt<45; attempt++) {
         await new Promise(resolve=>setTimeout(resolve,1000));
         const meta = await fetch(metaUrl, {cache:'no-store'}).then(r=>r.json()).catch(()=>({}));
         if (meta.generated_at && meta.generated_at !== before.generated_at) {
+          before.generated_at = meta.generated_at;
           // the page refreshes its data in place; a reload is only the fallback
-          if (window.quotaRefresh) { await window.quotaRefresh(); dialog.close(); } else { location.reload(); }
-          return;
+          if (!window.quotaRefresh) { location.reload(); return; }
+          await window.quotaRefresh();
+          // Check the plotted price, not just the save: a save that landed on
+          // another plan's entry used to look like success here. A routine
+          // sample regen can land first, so keep waiting for the next one.
+          const fresh = ((window._quotaRawData || {}).panels || []).find(p => p.vendor === panel.vendor);
+          shown = fresh && fresh.subscription ? fresh.subscription.monthly_usd : null;
+          if (shown === payload.monthly_usd) { dialog.close(); return; }
         }
       }
-      status.textContent = 'Saved. The renderer has not finished updating. Reload this dashboard shortly.';
+      status.textContent = shown === undefined
+        ? 'Saved. The renderer has not finished updating. Reload this dashboard shortly.'
+        : `Saved $${payload.monthly_usd} for ${payload.plan || 'this provider'}, but the plot still shows ${shown == null ? 'no price' : '$' + shown}. Check the dash log.`;
     } catch (error) {
       status.textContent = persisted ? 'Saved. Plots could not refresh. Reload this dashboard to see the updated price.' : error.message;
     } finally { window.quotaSettingsPending = false; save.disabled = false; }
