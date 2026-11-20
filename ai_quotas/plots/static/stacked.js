@@ -292,7 +292,7 @@ quotaHeader = function(p) {
     picker.className = 'google-account-picker';
     picker.innerHTML = 'Quota pool<select aria-label="Google quota pool">'+p.google_pools.map(key =>
       '<option value="'+key+'">'+GOOGLE_POOLS[key]+'</option>').join('')+'</select>';
-    box.querySelector('.quota-reset-summary').after(picker);
+    box.querySelector('h2').after(picker);
   }
   return box.innerHTML;
 };
@@ -343,14 +343,18 @@ function quotaGoogleStackHeader(section, p) {
   }).join('');
   const html = '<summary>Accounts &amp; billing</summary>'+rows+'<p>'+quotaEscape(p.subscription.basis)+'</p>';
   if (details.innerHTML !== html) details.innerHTML = html;
-  const toggle = section.querySelector('.details-toggle');
-  toggle.onclick = () => {details.open = !details.open};
-  details.ontoggle = () => toggle.setAttribute('aria-expanded',String(details.open));
 }
 const quotaStackedOriginalUpdate = updateQuotaHeader;
 updateQuotaHeader = function(section,p,range) {
   if (!p.stacked) return quotaStackedOriginalUpdate(section,p,range);
   section.dataset.stacked = p.provider;
+  const warnings = p.stack_accounts.filter(a => a.stale || a.failure || !a.included ||
+    (p.google_pools && a.price === null)).map(a => ({
+      text:a.account, detail:[a.failure ? (/verify your account/i.test(a.failure) ? 'Verification required' : 'Quota check failed') : '',
+        a.stale ? 'Last reading '+quotaStackedWhen(a.latest) : '', !a.included ? 'No pool reading' : '',
+        p.google_pools && a.price === null ? 'AI price unverified' : ''].filter(Boolean).join(' · ')
+    }));
+  quotaRenderWarnings(section, warnings);
   if (p.google_pools) return quotaGoogleStackHeader(section, p);
   section.querySelector('.quota-reset-summary').textContent =
     p.stack_stale?`${p.stack_observed_total.toFixed(2)} observed units · ${p.stack_stale} stale`:
@@ -382,9 +386,6 @@ updateQuotaHeader = function(section,p,range) {
   section.querySelectorAll('.legend span').forEach((el,i)=>{
     const s=p.series[i+1];if(s)el.title=s.label+' · '+s.stack_weight+' units · '+s.stack_weight_source+' weight'+(s.stack_stale?' · last seen '+quotaStackedWhen(quotaLastNumber(s.stack_observed)):'');
   });
-  const toggle = section.querySelector('.details-toggle');
-  toggle.onclick = () => {details.open=!details.open};
-  details.ontoggle = () => toggle.setAttribute('aria-expanded',String(details.open));
 };
 function quotaStackedControls() {
   const controls = document.querySelector('header .controls');

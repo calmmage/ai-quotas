@@ -43,7 +43,7 @@ function createQuotaLayout(engine, resize) {
     tokens: ['hidden', 'background', 'strip'].includes(quotaLayoutRead('quota-layout-tokens')) ? quotaLayoutRead('quota-layout-tokens') : 'hidden',
     sessions: quotaLayoutRead('quota-layout-sessions') === 'dim' ? 'dim' : 'hidden',
   };
-  if (state.height && state.height < 270) state.height = 0;
+  if (state.height && state.height < 120) state.height = 0;
   const host = document.querySelector('.layout-controls');
   function apply() {
     document.documentElement.dataset.sessions = state.sessions;
@@ -60,8 +60,8 @@ function createQuotaLayout(engine, resize) {
     const auto = host.querySelector('[data-layout-auto]');
     const height = host.querySelector('[data-layout-height]');
     auto.checked = !state.height;
-    height.disabled = !state.height;
-    height.value = state.height || 480;
+    const measured = document.querySelector('#grid .chart')?.clientHeight || 300;
+    height.value = state.height || Math.round(measured / 10) * 10;
     host.querySelector('[data-layout-tokens]').value = state.tokens;
     host.querySelector('[data-layout-height-output]').textContent = state.height ? state.height + 'px' : 'Fit';
     host.querySelectorAll('[data-cols]').forEach(b => {
@@ -82,7 +82,7 @@ function createQuotaLayout(engine, resize) {
   if (host) {
     host.querySelector('[data-layout-width]').addEventListener('input', e => change('width', Number(e.target.value)));
     host.querySelector('[data-layout-height]').addEventListener('input', e => change('height', Number(e.target.value)));
-    host.querySelector('[data-layout-auto]').addEventListener('change', e => change('height', e.target.checked ? 0 : 480));
+    host.querySelector('[data-layout-auto]').addEventListener('change', e => change('height', e.target.checked ? 0 : Number(host.querySelector('[data-layout-height]').value)));
     host.querySelector('[data-layout-tokens]').addEventListener('change', e => change('tokens', e.target.value));
     host.querySelector('[data-layout-reset]').addEventListener('click', () => {
       Object.assign(state, { cols: 2, width: 100, height: 0, tokens: 'hidden', sessions: 'hidden' });
@@ -122,6 +122,9 @@ function createQuotaLayout(engine, resize) {
       }
       document.documentElement.style.setProperty('--row-h', rowH + 'px');
       document.documentElement.style.setProperty('--chart-min', Math.round(chartMin) + 'px');
+      if (host && !state.height) {
+        host.querySelector('[data-layout-height]').value = grid?.querySelector('.chart')?.clientHeight || chartMin;
+      }
     },
     // Preserve the preference while reducing columns on small screens; the
     // phone layout is one column whatever the width.
@@ -317,7 +320,7 @@ function quotaUpdateSpendStrip(c, before, range) {
 function quotaEnableReorder(grid) {
   if (!grid || grid.dataset.reorder) return;
   grid.dataset.reorder = '1';
-  const SKIP = 'button, a, input, select, textarea, summary, .value-details';
+  const SKIP = 'button, a, input, select, textarea, summary, .quota-popover, .value-details';
   const reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
   const moving = new Set();
   let drag = null;

@@ -241,3 +241,43 @@ html.night .missing-windows { color: #e5c28d; }
 .google-billing-row { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:.5rem; padding:.4rem 0; border-bottom:1px solid #8884; }
 .google-billing-row strong { overflow-wrap:anywhere; }
 .google-billing-row small { grid-column:1/-1; line-height:1.4; opacity:.82; }
+
+/* Each card keeps its chart and identity visible. The same live controls
+   and readings are available in the top layer, outside the chart's clip. */
+.panel .phead h2 { padding:1px 0; overflow:visible; }
+.panel .quota-tip-trigger {
+  display:inline-grid; flex:none; place-items:center; width:26px; height:26px;
+  padding:0; border:0; border-radius:5px; background:transparent;
+  color:inherit; opacity:.65; font:16px/1 system-ui,sans-serif; cursor:pointer;
+}
+.panel .quota-tip-trigger:hover, .panel .quota-tip-trigger:focus-visible,
+.panel .quota-tip-trigger[aria-expanded=true] { background:#8882; opacity:1; }
+.panel .quota-tip-trigger:focus-visible { outline:2px solid #5c96ca; outline-offset:-1px; }
+.panel .quota-warning { color:#996900; opacity:1; }
+html.night .panel .quota-warning { color:#edbc58; }
+.panel .quota-tip-trigger[hidden] { display:none; }
+.panel .quota-popover {
+  position:fixed; inset:auto; margin:0; box-sizing:border-box; width:360px;
+  max-width:calc(100vw - 12px); max-height:min(65dvh,460px); overflow:auto;
+  padding:12px 14px; border:1px solid #bec4cb; border-radius:8px;
+  color:#22262c; background:#fff; box-shadow:0 6px 24px #0003;
+  font:13px/1.45 system-ui,sans-serif; text-align:left; cursor:auto;
+}
+html.night .panel .quota-popover { color:#e4e7ed; background:#20232d; border-color:#494e5d; }
+.panel .quota-popover :is(.usage-line,.value-line,.sample-status) {
+  white-space:normal; overflow:visible; text-overflow:clip; line-height:1.45;
+}
+.panel .quota-popover .value-details > summary { display:list-item; cursor:pointer; }
+.panel .quota-popover .value-details { margin:8px 0 0; }
+.panel .quota-popover .reset-reserve:not([hidden]), .panel .quota-popover .credit-balance:not([hidden]) {
+  float:none; display:flex; align-items:baseline; flex-wrap:wrap; gap:4px;
+  margin:5px 0; padding:0; background:none; border:none; opacity:1; cursor:auto;
+}
+.panel .quota-popover :is(.reset-reserve,.credit-balance) strong { font-size:14px; }
+.panel .quota-popover :is(.reset-reserve,.credit-balance) .reset-text { display:inline; white-space:normal; }
+.panel .quota-popover .reset-text > span + span::before { content:" · "; }
+html[data-view=phone] .panel .quota-popover .reset-text :is(.wordy,.reset-extra) { display:inline; }
+.panel .quota-popover .status-details p { margin:0 0 6px; }
+.panel .quota-popover .stale-actions { margin-top:6px; }
+.panel .quota-popover .quota-reset-summary { margin:0 0 6px; }
+.panel .phead .google-account-picker { margin:2px 0; font-size:11px; }

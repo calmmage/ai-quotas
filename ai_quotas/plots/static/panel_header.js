@@ -423,6 +423,13 @@ function quotaMaybeAutoCheck(section, p, check) {
     }
   }, 400);
 }
+function quotaRenderWarnings(section, items) {
+  const button = section.querySelector('.quota-warning');
+  button.hidden = !items.length;
+  if (button.hidden && button.popoverTargetElement?.matches(':popover-open')) button.popoverTargetElement.hidePopover();
+  quotaSetHtml(section.querySelector('.status-details'), items.map(i =>
+    `<p><strong>${quotaEscape(i.text)}</strong>${i.detail && i.detail !== i.text ? '<br>'+quotaEscape(i.detail) : ''}</p>`).join(''));
+}
 function quotaApplyPanelChrome(section, p, nowMs) {
   if (!section || !p) return;
   const now = nowMs == null ? Date.now() : nowMs;
@@ -431,26 +438,15 @@ function quotaApplyPanelChrome(section, p, nowMs) {
   const items = quotaStatusItems(p, now, state, showShort);
   const resetSummary = section.querySelector('.quota-reset-summary');
   if (resetSummary) resetSummary.textContent = quotaResetSummary(p, now, showShort);
-  const info = section.querySelector('.status-toggle');
-  const statusDetails = section.querySelector('.status-details');
-  if (info && statusDetails) {
-    if (!statusDetails.id) statusDetails.id = `quota-status-${quotaApplyPanelChrome.statusId = (quotaApplyPanelChrome.statusId || 0) + 1}`;
-    info.setAttribute('aria-controls', statusDetails.id);
-    info.hidden = !items.length;
-    info.title = items.map(i => i.detail || i.text).join('\n');
-    statusDetails.innerHTML = items.map(i => `<p>${quotaEscape(i.text)}${i.detail && i.detail !== i.text ? `<br>${quotaEscape(i.detail)}` : ''}</p>`).join('');
-    info.onclick = () => {
-      statusDetails.hidden = !statusDetails.hidden;
-      info.setAttribute('aria-expanded', String(!statusDetails.hidden));
-    };
-    info.onkeydown = event => {
-      if (event.key === 'Escape') { statusDetails.hidden = true; info.setAttribute('aria-expanded', 'false'); }
-    };
-    if (!items.length) { statusDetails.hidden = true; info.setAttribute('aria-expanded', 'false'); }
-    statusDetails.onkeydown = event => {
-      if (event.key === 'Escape') { statusDetails.hidden = true; info.setAttribute('aria-expanded', 'false'); info.focus(); }
-    };
-  }
+  const warnings = items.filter(item => item.text !== state.modelLimit || !state.modelLimitUsable);
+  if (state.spare) warnings.push({text: state.spare === 'stop'
+    ? 'Most of this quota is unused and resets within a day.' : 'Unused quota expires soon.'});
+  if (state.exhausted) warnings.push({text:'Quota exhausted'});
+  const credit = p.reset_credits;
+  const hoursLeft = (Date.parse(credit?.next_expiry) - now) / 3600000;
+  if (credit?.available > 0 && hoursLeft > 0 && hoursLeft <= 168 && now - Date.parse(credit.checked_at) <= 7200000)
+    warnings.push({text:'Unused reset credits expire '+quotaStamp(Date.parse(credit.next_expiry)/1000)});
+  quotaRenderWarnings(section, warnings);
   section.classList.toggle('spare-warn', state.spare === 'warn');
   section.classList.toggle('spare-stop', state.spare === 'stop');
   section.classList.toggle('exhausted', !!state.exhausted);
@@ -458,17 +454,7 @@ function quotaApplyPanelChrome(section, p, nowMs) {
   else delete section.dataset.spare;
   if (state.exhausted) section.dataset.exhausted = '1';
   else delete section.dataset.exhausted;
-  const spareTitle = {
-    warn: 'Unused quota expires soon',
-    stop: 'Most of this quota is still unused and resets within a day',
-  };
-  section.title = state.spare ? spareTitle[state.spare] : '';
-  const status = section.querySelector('.sample-status');
-  if (status) {
-    status.hidden = !items.length;
-    status.textContent = items.length ? items[0].text : '';
-    status.title = items.map(i => i.detail || i.text).join('\n');
-  }
+  section.removeAttribute('title');
   const actions = section.querySelector('.stale-actions');
   if (actions) actions.hidden = !state.fix;
   const check = section.querySelector('.check-now');
@@ -723,7 +709,67 @@ function quotaGoogleRemaining(p, nowSec = Date.now()/1000) {
     return `${label} ${fresh ? Math.round(s.y[i])+'%' : 'unknown'}`;
   }).join(' · ') + ' remaining';
 }
-const QUOTA_SETTINGS_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>';
+let quotaPopoverId = 0;
+let quotaPositionOpenPopover;
+if (typeof window !== 'undefined' && window.addEventListener) {
+  for (const event of ['resize', 'scroll'])
+    window.addEventListener(event, () => quotaPositionOpenPopover?.(), {passive:true});
+}
+function bindQuotaPopovers(head) {
+  for (const button of head.querySelectorAll('[popovertarget]')) {
+    const popup = button.popoverTargetElement;
+    let pinned = false, closeTimer;
+    const cancelClose = () => clearTimeout(closeTimer);
+    function place() {
+      if (!popup.matches(':popover-open')) return;
+      const anchor = button.getBoundingClientRect();
+      if (anchor.bottom <= 0 || anchor.top >= innerHeight) { popup.hidePopover(); return; }
+      const box = popup.getBoundingClientRect();
+      const left = Math.max(6, Math.min(anchor.left, innerWidth - box.width - 6));
+      const top = anchor.bottom + box.height + 6 <= innerHeight
+        ? anchor.bottom + 3 : Math.max(6, anchor.top - box.height - 3);
+      popup.style.left = left + 'px';
+      popup.style.top = top + 'px';
+    }
+    const observer = new ResizeObserver(place);
+    function open() {
+      cancelClose();
+      if (!popup.matches(':popover-open')) popup.showPopover({source:button});
+      place();
+    }
+    function leave() {
+      cancelClose();
+      closeTimer = setTimeout(() => {
+        if (!pinned && !popup.contains(document.activeElement) && !popup.matches(':hover') &&
+            !button.matches(':hover,:focus-visible')) popup.hidePopover();
+      }, 160);
+    }
+    button.onpointerenter = e => { if (e.pointerType === 'mouse') open(); };
+    button.onpointerleave = leave;
+    button.onfocus = () => { if (button.matches(':focus-visible')) open(); };
+    button.onblur = leave;
+    button.onclick = e => {
+      e.preventDefault();
+      if (pinned && popup.matches(':popover-open')) popup.hidePopover();
+      else { open(); pinned = true; }
+    };
+    popup.onpointerenter = cancelClose;
+    popup.onpointerleave = leave;
+    popup.addEventListener('focusout', leave);
+    popup.addEventListener('toggle', () => {
+      const visible = popup.matches(':popover-open');
+      button.setAttribute('aria-expanded', String(visible));
+      if (visible) {
+        observer.observe(popup);
+        quotaPositionOpenPopover = place;
+      } else {
+        pinned = false;
+        observer.disconnect();
+        if (quotaPositionOpenPopover === place) quotaPositionOpenPopover = null;
+      }
+    });
+  }
+}
 // The reset card floats right so the lines below it get the full panel width.
 // "credits remaining" → "credits<span class=wordy> remaining</span>": the
 // phone layout drops the second word; a single word stays as is.
@@ -746,23 +792,21 @@ function quotaHeader(p) {
   const fullAccount = (p.source && p.source.account) || p.account || '';
   const srcText = quotaSourceText(p);
   const tooltip = (p && p.distinguish) || srcText || fullAccount || title;
-  return `<aside class="credit-balance" aria-label="Credits" hidden></aside><aside class="reset-reserve" aria-label="Available quota resets"></aside><div class="value-summary">
-    <h2><span class="vendor-name" title="${quotaEscape(tooltip)}">${quotaEscape(title)}</span>${showAccount && username ? `<span class="account-name" title="${quotaEscape(fullAccount)}">${quotaEscape(username)}</span>` : ''}<button type="button" class="details-toggle" aria-expanded="false" aria-label="Details & settings" title="Details & settings">${QUOTA_SETTINGS_ICON}</button></h2>
+  const id = 'quota-card-' + ++quotaPopoverId;
+  const name = quotaEscape([title, showAccount && username].filter(Boolean).join(' '));
+  return `<div class="value-summary">
+    <h2><span class="vendor-name" title="${quotaEscape(tooltip)}">${quotaEscape(title)}</span>${showAccount && username ? `<span class="account-name" title="${quotaEscape(fullAccount)}">${quotaEscape(username)}</span>` : ''}
+    <button type="button" class="quota-tip-trigger" aria-label="Information for ${name}" aria-expanded="false" popovertarget="${id}-info">ⓘ</button>
+    <button type="button" class="quota-tip-trigger quota-warning" aria-label="Alerts for ${name}" aria-expanded="false" popovertarget="${id}-alert" hidden>⚠</button></h2>
+    <div popover="auto" class="quota-popover quota-info" id="${id}-info" role="region" aria-label="Quota information">
     <p class="quota-reset-summary"></p>
+    <aside class="credit-balance" aria-label="Credits" hidden></aside><aside class="reset-reserve" aria-label="Available quota resets"></aside>
     <p class="source-line" hidden></p>
     ${p.google_accounts ? `<label class="google-account-picker">Viewing account<select aria-label="Google account">${p.google_accounts.map(a => `<option value="${quotaEscape(a.account)}"${a.account === fullAccount ? ' selected' : ''}>${quotaEscape(a.account)} · ${quotaEscape(a.plan)}</option>`).join('')}</select></label>` : ''}
     ${p.google_verification ? '<p class="subscription-note">Google requests account verification. Current balances are unknown.</p>' : ''}
     ${p.declared_subscription ? `<p class="subscription-note">${quotaEscape(p.declared_subscription.plan)} subscription · confirmed by you.${p.declared_subscription.mismatch ? ` Google currently reports ${quotaEscape(p.declared_subscription.reported_plan || 'an unknown quota tier')} access.` : ''}</p>` : ''}
-    <p class="reset-countdown" role="timer" hidden></p>
     <div class="value-row"><p class="value-line"></p>${missingPrice ? settingsButton : ''}</div>
     <p class="usage-line"></p>
-    <div class="stale-row"><p class="sample-status" role="status" hidden></p>
-    <button type="button" class="status-toggle" aria-label="Status details for ${quotaEscape(title)}" aria-expanded="false" hidden><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v1"/></svg></button>
-    </div><div class="status-details" tabindex="-1" hidden></div>
-    <div class="stale-actions" hidden>
-      <button type="button" class="check-now" hidden>Check now</button>
-      <button type="button" class="stale-fix" hidden>Copy fix command</button>
-    </div>
     <details class="value-details"><summary>Details & settings</summary>
       ${missingPrice ? '' : settingsButton}
       ${srcText ? `<p class="source-info">Source: <code>${quotaEscape(srcText)}</code></p>` : ''}
@@ -770,7 +814,11 @@ function quotaHeader(p) {
       <p class="pace-detail"></p>
       <p>Dollar amounts estimate subscription value. Lost means unused quota at renewal or expired reset credits, offset by inferred bonus refills. Quota you can still spend is excluded.</p>
       <p>Plan utilisation averages the consumed percentage of observed quota periods ending in this view, expired unused credits (0% used), and the active period when its latest reading is in view. It includes each period's full usage, even if that period started before the view. Used effectively values that consumed quota at its allocation price; it does not measure output quality or cash savings. Allocation prices weight utilisation when known; unpriced or free periods use equal weights. Unspent spare resets are excluded. Sampling gaps may hide additional periods.</p>
-    </details></div>`;
+    </details></div><div popover="auto" class="quota-popover" id="${id}-alert" role="region" aria-label="Quota alerts">
+    <p class="sample-status" role="status" hidden></p><div class="status-details"></div>
+    <p class="reset-countdown" role="timer" hidden></p>
+    <div class="stale-actions" hidden><button type="button" class="check-now" hidden>Check now</button>
+    <button type="button" class="stale-fix" hidden>Copy fix command</button></div></div></div>`;
 }
 // Dollars still above the line that reaches 0 at the next scheduled reset,
 // at the last sample inside the visible range. Null when the series has no price.
@@ -843,12 +891,6 @@ function updateQuotaHeader(section, p, range) {
     render(window._quotaRawData);
   };
   section.querySelector('.subscription-edit').onclick = () => openSubscriptionSettings(p);
-  const toggle = section.querySelector('.details-toggle');
-  const details = section.querySelector('.value-details');
-  if (toggle && details) {
-    toggle.onclick = () => { details.open = !details.open; };
-    details.ontoggle = () => toggle.setAttribute('aria-expanded', String(details.open));
-  }
   quotaApplyPanelChrome(section, p);
   // Plotly paints after reflow, which can happen after window.load. Open a
   // deep link only once this provider's button and panel are actually ready.

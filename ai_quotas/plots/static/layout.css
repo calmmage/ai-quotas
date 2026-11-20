@@ -56,8 +56,8 @@ html.quota-dragging, html.quota-dragging * { cursor:grabbing !important; user-se
    (saved toggle > desktop-site request > width), so "Request Desktop Website"
    and the header toggle get the desktop columns at any width. */
 html[data-view=phone] #grid, html[data-view=phone] .provider-setup { width:100%; }
-html[data-view=phone] #grid .panel .chart { min-height:220px; }
-html[data-view=phone] #grid .panel[data-vendor="Google"] .chart { min-height:260px; }
+
+
 html[data-view=phone] #grid { gap:8px; padding:8px 6px; }
 /* Compact controls leave room for the short-window toggle and both modes. */
 html[data-view=phone] body > header { gap:4px 8px; padding:6px 8px; }
