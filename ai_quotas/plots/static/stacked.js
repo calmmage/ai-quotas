@@ -286,6 +286,7 @@ quotaHeader = function(p) {
   const box = document.createElement('div');
   box.innerHTML = html;
   box.querySelectorAll('.account-name,.subscription-edit,.subscription-note').forEach(el => el.remove());
+  if (p.google_pools) box.querySelectorAll('.reset-reserve,.credit-balance').forEach(el => el.remove());
   if (p.google_pools?.length) {
     const picker = document.createElement('label');
     picker.className = 'google-account-picker';
@@ -315,7 +316,7 @@ function quotaGoogleStackHeader(section, p) {
   usage.textContent = coverage.join(' · ');
   const value = section.querySelector('.value-line');
   value.textContent = currentPaid.length
-    ? Number((100*p.stack_observed_total).toFixed(2))+'% of Claude price remaining across '+currentPaid.length+' current paid '+(currentPaid.length===1?'account':'accounts')
+    ? 'Current paid quota · '+Number((100*p.stack_observed_total).toFixed(2))+'% on the $200 scale · '+currentPaid.length+' '+(currentPaid.length===1?'account':'accounts')
     : 'Current paid quota unavailable';
   const select = section.querySelector('[aria-label="Google quota pool"]');
   if (select) {
