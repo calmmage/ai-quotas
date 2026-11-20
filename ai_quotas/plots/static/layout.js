@@ -74,7 +74,7 @@ function createQuotaLayout(engine, resize) {
     state[key] = value;
     quotaLayoutSave('quota-layout-' + key, value);
     apply();
-    resize();
+    resize(key);
   }
   document.querySelectorAll('[data-session-toggle]').forEach(button => {
     button.addEventListener('click', () => change('sessions', state.sessions === 'dim' ? 'hidden' : 'dim'));
@@ -91,7 +91,7 @@ function createQuotaLayout(engine, resize) {
       const last = quotaOrderCharts.last;
       if (last && window._quotaPanels) quotaOrderCharts(last.charts, quotaOrderedPanels(window._quotaPanels), last.grid);
       apply();
-      resize();
+      resize('reset');
     });
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape' && host.open) { host.open = false; host.querySelector('summary').focus(); }

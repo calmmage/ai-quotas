@@ -237,3 +237,7 @@ html.night .model-limit { color: #ffaaa1; }
 html.night .model-limit.muted { color: inherit; }
 html.night .missing-windows { color: #e5c28d; }
 .panel { scroll-margin-top: 100px; }
+
+.google-billing-row { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:.5rem; padding:.4rem 0; border-bottom:1px solid #8884; }
+.google-billing-row strong { overflow-wrap:anywhere; }
+.google-billing-row small { grid-column:1/-1; line-height:1.4; opacity:.82; }

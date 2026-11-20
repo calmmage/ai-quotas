@@ -179,7 +179,7 @@ const emptyEl = document.getElementById('empty');
 const rangeEl = document.getElementById('range-nav');
 const plots = []; // {div, section, head, strip, panel, headSig, vendor}
 const range = createRangeController();
-const layout = createQuotaLayout('plotly', () => setCols(null, false));
+const layout = createQuotaLayout('plotly', (key) => (key === 'sessions' || key === 'reset') && window._quotaRawData ? render(window._quotaRawData) : setCols(null, false));
 let rangeNav = null;
 let applyingLayout = false;
 function axisMinMax() { return range.axisMinMax(); }
@@ -396,13 +396,13 @@ function buildFigure(p, width, height, plotHeight) {
       margin: { t: 28, l: 48, r: 14, b: 44 },
       dragmode: false,
       yaxis: {
-        title: { text: p.stacked ? 'weighted quota' : p.plot_scale ? quotaScaleAxisLabel(p) : '% remaining', font: { size: 11 } },
+        title: { text: p.stacked ? quotaStackedAxisLabel(p) : p.plot_scale ? quotaScaleAxisLabel(p) : '% remaining', font: { size: 11 } },
         range: p.stacked ? [-p.stack_capacity,p.stack_capacity*101] : [-2*k,102*k],
         fixedrange: true,
         showgrid: true, gridcolor: '#D6D6CE', gridwidth: 0.8, dtick: 20,
         minor: { showgrid: true, gridcolor: '#E8E8E2', gridwidth: 0.5, dtick: 5*k },
         tickvals:p.stacked?quotaStackedTicks(p):p.plot_scale?quotaScaleTicks(p):undefined,
-        ticktext:p.stacked?quotaStackedTicks(p).map(quotaStackedUnit):p.plot_scale?quotaScaleTicks(p).map(v=>quotaScaleTickText(p,v)):undefined, zeroline: false,
+        ticktext:p.stacked?quotaStackedTicks(p).map(v => quotaStackedUnit(p, v)):p.plot_scale?quotaScaleTicks(p).map(v=>quotaScaleTickText(p,v)):undefined, zeroline: false,
       },
       yaxis2: { overlaying: 'y', range: [0, tokenMax / 0.22], visible: false, fixedrange: true },
       xaxis: Object.assign({
@@ -571,7 +571,7 @@ function fillPanel(c, p) {
   c.panel = p;
   // header markup only changes when the subscription state does; keeping it
   // preserves an open <details> across refreshes
-  const headSig = [p.vendor, quotaDisplayTitle(p), quotaAccountUsername(p), p.subscription.provider, p.subscription.monthly_usd == null, p.subscription.basis].join('|');
+  const headSig = [p.vendor, quotaDisplayTitle(p), quotaAccountUsername(p), p.subscription.provider, p.subscription.monthly_usd == null, p.subscription.basis, p.google_pools?.join()].join('|');
   if (c.headSig !== headSig) { c.head.innerHTML = quotaHeader(p); c.headSig = headSig; }
 
 }

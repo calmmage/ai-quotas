@@ -72,7 +72,12 @@ function quotaStackedTicks(p) {
   if(ticks.at(-1)<p.stack_capacity*100-1e-6) ticks.push(p.stack_capacity*100);
   return ticks;
 }
-function quotaStackedUnit(v) {return Number((v/100).toFixed(2)).toString()}
+function quotaStackedUnit(p, value) {
+  return p.google_pools ? Math.round(value)+'%' : String(Number((value/100).toFixed(2)));
+}
+function quotaStackedAxisLabel(p) {
+  return p.google_pools ? '% of $200 Claude' : 'weighted quota';
+}
 function quotaStackedWhen(t){
   return Number.isFinite(t)?new Date(t*1000).toLocaleString(undefined,{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'}):'unavailable';
 }
@@ -80,7 +85,12 @@ function quotaStackedHover(s,y,t) {
   const parts=[];
   const i=s.t.indexOf(t),state=s.stack_state?.[i];
   if(state==='not observed')return ' · not observed yet';
-  if(state==='stale')return ' · last seen '+quotaStackedWhen(s.stack_observed[i])+' · stale';
+  if(state==='stale')parts.push('last seen '+quotaStackedWhen(s.stack_observed[i])+' · stale');
+  if (s.google_price_scale) {
+    parts.push(s.stack_price === null ? 'AI cost unverified' :
+      '$'+s.stack_price.toFixed(2)+'/mo × '+Number(y).toFixed(1)+'% = '+(y*s.stack_weight).toFixed(2)+'% of $200 Claude');
+    return ' · '+parts.join(' · ');
+  }
   if(state==='interpolated')parts.push('interpolated sampling gap');
   if(s.stack_weight_source==='assumed')parts.push('assumed weight '+s.stack_weight);
   parts.push(s.tokens_per_pct ? fmtTok(y*s.tokens_per_pct) : 'tokens unmeasured');
@@ -101,48 +111,75 @@ function quotaStackedDrawGaps(u,p){
     ctx.restore();
   }
 }
-function quotaStackedStacks(raw) {
+const QUOTA_CLAUDE_REFERENCE_USD = 200;
+const GOOGLE_POOLS = {
+  week_gemini_pro: 'Gemini · week', week_gemini_argon: 'Argon · week', week_opus: 'Claude/GPT · week',
+  '5h_gemini_pro': 'Gemini · 5h', '5h_gemini_argon': 'Argon · 5h', '5h_opus': 'Claude/GPT · 5h',
+};
+let quotaGooglePool = quotaLayoutRead('quota-google-pool') || 'week_gemini_pro';
+
+function quotaGoogleBillingPrice(billing, today) {
+  if (billing?.valid_before && today >= billing.valid_before) return null;
+  const price = billing?.monthly_usd;
+  return Number.isFinite(price) && price >= 0 ? price : null;
+}
+
+function quotaStackedStacks(raw, googleOnly = false) {
+  const today = new Date().toISOString().slice(0, 10);
   const result = [];
   for (const [provider, title, windowName] of [
     ['claude','Claude','week'], ['codex','Codex','week'],
     ['agy','Google','week_gemini_pro'], ['grok','Grok','week'],
   ]) {
-    const candidates = raw.panels.filter(p => p.provider === provider &&
-      (p.series || []).some(s => s.window === windowName));
+    const google = provider === 'agy';
+    if (googleOnly && !google) continue;
+    const candidates = raw.panels.filter(p => p.provider === provider);
+    const pools = google ? Object.keys(GOOGLE_POOLS).filter(key =>
+      (!key.startsWith('5h') || (typeof layout !== 'undefined' && layout.sessions())) &&
+      candidates.some(p => (p.series || []).some(s => s.window === key && !s.observed_cap && s.y.some(Number.isFinite)))) : [];
+    const selectedWindow = google ? (pools.includes(quotaGooglePool) ? quotaGooglePool : pools[0]) : windowName;
     const unique = new Map();
     for (const p of candidates) {
-      const s = p.series.find(s => s.window === windowName);
+      const s = (p.series || []).find(s => s.window === selectedWindow && !s.observed_cap);
       const account = p.account || (p.source || {}).account;
-      if (!account || !s) continue;
+      if (!account || (!google && !s)) continue;
       quotaStackedNames[account]=p.account_label||(!p.account?'personal':account.split('@')[0]);
-      const i = s.y.findLastIndex(v => Number.isFinite(v));
+      const i = s ? s.y.findLastIndex(Number.isFinite) : -1;
       const latest = i < 0 ? 0 : s.t[i];
       if (!unique.has(account) || unique.get(account).latest < latest)
-        unique.set(account, {panel:p, series:s, account, latest,observations:quotaStackedObservations(s)});
+        unique.set(account, {panel:p, series:s, account, latest,observations:s ? quotaStackedObservations(s) : []});
     }
     const all = [...unique.values()];
     const observed = Math.max(0, ...all.map(a => a.latest));
-    const reference=Math.min(...all.map(a=>quotaStackedPrice(a.panel)).filter(p=>p>0).map(p=>p/100));
+    const now = google ? Math.max(observed, Date.now()/1000) : observed;
+    const reference=google ? 1 : Math.min(...all.map(a=>quotaStackedPrice(a.panel)).filter(p=>p>0).map(p=>p/100));
     const defaultWeight=Number.isFinite(reference)?reference:1;
     all.forEach(a=>{
+      a.stale = !!a.latest && (now-a.latest>7200 || !!(a.series?.resets_at && a.series.resets_at<=now)
+        || (google && !!a.panel.source?.failing));
+      if (google) {
+        a.price = quotaGoogleBillingPrice(a.panel.google_ai_billing, today);
+        a.weight = (a.price ?? 0) / QUOTA_CLAUDE_REFERENCE_USD;
+        a.weightSource = a.price === null ? 'unknown' : 'billing';
+        return;
+      }
       a.price=quotaStackedPrice(a.panel);
       a.weightKey=quotaStackedWeightKey(provider,a.account,a.panel);
       const manual=quotaStackedWeights[a.weightKey];
       a.weight=Number.isFinite(manual)&&manual>0?manual:a.price>0?a.price/100:defaultWeight;
       a.weightSource=Number.isFinite(manual)&&manual>0?'manual':a.price>0?'price':'assumed';
-      a.stale=!a.latest||observed-a.latest>7200||!!(a.series.resets_at&&a.series.resets_at<=observed);
     });
     const known = all.filter(a=>a.observations.length);
-    if (all.length<2 || !known.length) continue;
+    if (google ? !all.length : (all.length<2 || !known.length)) continue;
     const capacity=known.reduce((n,a)=>n+a.weight,0);
-    const xs = [...new Set(known.flatMap(a => a.series.t).concat(observed))].sort((a,b) => a-b);
+    const xs = [...new Set(known.flatMap(a => a.series.t).concat(observed || Math.floor(now)))].sort((a,b) => a-b);
     const samples=known.map(a=>xs.map(t=>quotaStackedSample(a,t)));
     const rawValues=samples.map(rows=>rows.map(r=>r.value));
     // Missing accounts never erase other accounts. Display interpolation is
     // explicitly marked; original samples are untouched. Not-yet-observed
     // layers have no height and no numeric tooltip reading.
     const sum=xs.map(()=>0);
-    const first = known[0].panel;
+    const first = (known[0] || all[0]).panel;
     const series = [{label:'Stack baseline', window:'stack_baseline', color:'transparent',
       focus:false, dim:false, t:xs, y:[...sum], resets_at:null}];
     known.forEach((a,i) => {
@@ -155,13 +192,16 @@ function quotaStackedStacks(raw) {
         stack_account:a.account,stack_weight_source:a.weightSource,stack_stale:a.stale,
         stack_state:samples[i].map(r=>r.state),stack_observed:samples[i].map(r=>r.at),
         resets_at:a.series.resets_at,
-        window_usd:a.price==null?null:a.price/((a.panel.subscription.regular_allocations||720/168)+(a.panel.subscription.included_resets||0)),
+        google_price_scale:google,
+        window_usd:google || a.price==null?null:a.price/((a.panel.subscription.regular_allocations||720/168)+(a.panel.subscription.included_resets||0)),
         share:a.series.share??1,
         point_usd:[], tokens_per_pct:a.series.tokens_per_pct??null});
     });
     const last = sum.findLastIndex(v => Number.isFinite(v));
     const panel={...first, vendor:'Stacked '+title, title:title+' · all accounts',
-      stacked:true, stack_count:known.length, stack_capacity:capacity,
+      stacked:true, stack_count:known.length, stack_capacity:google ? Math.max(1, Math.ceil(capacity)) : capacity,
+      google_pools:google ? pools : null, google_pool:selectedWindow,
+      stack_priced_usd:google ? all.reduce((n,a)=>n+(a.price ?? 0),0) : null,
       stack_total:last < 0 ? null : sum[last]/100,
       stack_observed_total:known.reduce((n,a)=>n+(a.stale?0:quotaLastNumber(a.series.y)*a.weight/100),0),
       stack_stale:known.filter(a=>a.stale).length,
@@ -171,23 +211,26 @@ function quotaStackedStacks(raw) {
       })),
       stack_missing:all.length-known.length,
       stack_accounts:all.map(a=>({label:quotaStackedNames[a.account]||a.account.split('@')[0],account:a.account,weight:a.weight,
-        plan:a.panel.subscription?.label,remaining:quotaLastNumber(a.series.y),included:known.includes(a),
+        plan:a.panel.subscription?.plan || a.panel.subscription?.label,billing:a.panel.google_ai_billing,
+        failure:a.panel.source?.failing,reset:a.series?.resets_at,
+        remaining:a.series ? quotaLastNumber(a.series.y) : null,included:known.includes(a),
         reason:a.stale?'stale':a.weightSource==='assumed'?'assumed weight':'',latest:a.latest,
         stale:a.stale,weightSource:a.weightSource,weightKey:a.weightKey,price:a.price})),
       account:null,
       source:{account:null,device:first.source && first.source.device,ts:first.source && first.source.ts},
       subscription:{...first.subscription,plan:'',label:title+' · all accounts',monthly_usd:null,
-        basis:'All accounts are plotted. Known prices use monthly USD / $100 as a weight proxy. Unknown or free-plan capacity uses the smallest known positive weight for this provider until edited here; ? marks that assumed weight, not a claimed price or verified token allowance. Stale layers show the last observation as a dashed ghost and are not included in the observed current subtotal. Hatched intervals bridge sampling gaps for display only; hover identifies interpolation. Original measurements stay unchanged.'},
+        basis:google ? 'All chart dates use the currently recorded monthly prices. Each account contributes its monthly AI subscription price × the fraction of its selected quota remaining. A full $200 Claude subscription sets the 100% reference. Each pool is shown separately. Unknown costs are excluded. Dashed layers retain stale observations. Google does not publish a fixed token allowance.' : 'All accounts are plotted. Known prices use monthly USD / $100 as a weight proxy. Unknown or free-plan capacity uses the smallest known positive weight for this provider until edited here; ? marks that assumed weight, not a claimed price or verified token allowance. Stale layers show the last observation as a dashed ghost and are not included in the observed current subtotal. Hatched intervals bridge sampling gaps for display only; hover identifies interpolation. Original measurements stay unchanged.'},
       declared_subscription:null, google_account:null, google_accounts:null,
       model_limits:[], argon_quota:null, missing_windows:[], short_reading:null,
       credits_balance:null, reset_credits:{status:'unavailable',checked_at:null,available:null,credits:[]},
       underutilised:[],usage_periods:[],boosts:[],series,burn_ticks:[],budget:[],inferred:[],spend:[],
       resets:[],
-      distinguish:'All '+title+' accounts; ? = assumed weight, dashed = stale observation.',configured:true};
+      distinguish:google ? 'Monthly AI subscription prices calibrated to the $200 Claude plan.' : 'All '+title+' accounts; ? = assumed weight, dashed = stale observation.',configured:true};
     panel.stack_gaps=panel.stack_gaps.sort((a,b)=>a[0]-b[0]).reduce((ranges,r)=>{
       const last=ranges.at(-1);if(last&&r[0]<=last[1])last[1]=Math.max(last[1],r[1]);else ranges.push([...r]);return ranges;
     },[]);
     known.forEach((a,layer)=>{
+      if (google && !a.weight) return;
       const color=series[layer+1].color;
       for(const b of a.panel.burn_ticks||[]){
         if(b.color!==a.series.color)continue;
@@ -200,6 +243,7 @@ function quotaStackedStacks(raw) {
       panel.budget.push(...quotaStackedGuides(panel,layer,(a.panel.budget||[]).filter(b=>b.color===a.series.color)));
       panel.inferred.push(...quotaStackedGuides(panel,layer,(a.panel.inferred||[]).filter(b=>b.color===a.series.color)));
       for(const r of a.panel.resets||[]){
+        if (google && r.line_color !== a.series.color) continue;
         const bounds=quotaStackedTerritory(panel,layer,r.t);
         if(!bounds)continue;
         panel.resets.push({...r,stack_layer:layer,stack_bounds:bounds,
@@ -212,8 +256,8 @@ function quotaStackedStacks(raw) {
 }
 function quotaStackedPanels(data) {
   const originals = quotaGooglePanels(data.panels);
-  if(!quotaStackedShowStacks)return originals;
-  const stacks=quotaStackedStacks(data),byProvider=new Map(stacks.map(p=>[p.provider,p]));
+  const stacks = quotaStackedStacks(data, !quotaStackedShowStacks).filter(p => quotaStackedShowStacks || p.provider === 'agy');
+  const byProvider = new Map(stacks.map(p=>[p.provider,p]));
   stacks.forEach(stack => {
     stack.order_vendors = originals.filter(p => p.provider === stack.provider).map(p => p.vendor);
   });
@@ -242,6 +286,13 @@ quotaHeader = function(p) {
   const box = document.createElement('div');
   box.innerHTML = html;
   box.querySelectorAll('.account-name,.subscription-edit,.subscription-note').forEach(el => el.remove());
+  if (p.google_pools?.length) {
+    const picker = document.createElement('label');
+    picker.className = 'google-account-picker';
+    picker.innerHTML = 'Quota pool<select aria-label="Google quota pool">'+p.google_pools.map(key =>
+      '<option value="'+key+'">'+GOOGLE_POOLS[key]+'</option>').join('')+'</select>';
+    box.querySelector('.quota-reset-summary').after(picker);
+  }
   return box.innerHTML;
 };
 const quotaStackedOriginalFill = fillPanel;
@@ -249,10 +300,57 @@ fillPanel = function(c,p) {
   quotaStackedOriginalFill(c,p);
   if(p.stacked && c.legend) c.legend.querySelector('span')?.remove();
 };
+function quotaGoogleStackHeader(section, p) {
+  const accounts = p.stack_accounts;
+  const unknown = accounts.filter(a => a.price === null).length;
+  const currentPaid = accounts.filter(a => a.price > 0 && a.included && !a.stale);
+  const summary = section.querySelector('.quota-reset-summary');
+  summary.textContent = '$'+p.stack_priced_usd.toFixed(2)+'/mo priced · '+
+    Number((100*p.stack_priced_usd/QUOTA_CLAUDE_REFERENCE_USD).toFixed(2))+'% of $200 Claude';
+  const coverage = [accounts.length+' accounts'];
+  if (unknown) coverage.push(unknown+' unpriced');
+  if (p.stack_stale) coverage.push(p.stack_stale+' stale');
+  if (p.stack_missing) coverage.push(p.stack_missing+' without a pool reading');
+  const usage = section.querySelector('.usage-line');
+  usage.textContent = coverage.join(' · ');
+  const value = section.querySelector('.value-line');
+  value.textContent = currentPaid.length
+    ? Number((100*p.stack_observed_total).toFixed(2))+'% of Claude price remaining across '+currentPaid.length+' current paid '+(currentPaid.length===1?'account':'accounts')
+    : 'Current paid quota unavailable';
+  const select = section.querySelector('[aria-label="Google quota pool"]');
+  if (select) {
+    select.value = p.google_pool;
+    select.onchange = () => {
+      quotaGooglePool = select.value;
+      quotaLayoutSave('quota-google-pool', quotaGooglePool);
+      render(window._quotaRawData);
+    };
+  }
+  const details = section.querySelector('.value-details');
+  const rows = accounts.map(a => {
+    const expired = a.price === null && a.billing?.valid_before && Number.isFinite(a.billing.monthly_usd);
+    const cost = expired ? 'Price expired '+a.billing.valid_before : a.price === null ? 'AI price unverified' : '$'+a.price.toFixed(2)+'/mo';
+    const remaining = a.included ? Number(a.remaining.toFixed(2))+'% remaining' : 'No pool reading';
+    const status = [remaining];
+    if (a.stale) status.push('last seen '+quotaStackedWhen(a.latest));
+    if (a.failure) status.push(/verify your account/i.test(a.failure) ? 'verification required' : 'quota check failed');
+    if (a.reset) status.push('reset '+quotaStackedWhen(a.reset));
+    const evidence = [a.billing?.description, a.billing?.as_of].filter(Boolean).join(' · ');
+    const plan = [a.billing?.plan, a.plan].filter((v,i,items)=>v && items.indexOf(v)===i).join(' · ');
+    return '<div class="google-billing-row"><strong>'+quotaEscape(a.account)+'</strong><span>'+quotaEscape(cost)+'</span>'+
+      '<small>'+quotaEscape([plan,status.join(' · '),evidence].filter(Boolean).join(' · '))+'</small></div>';
+  }).join('');
+  const html = '<summary>Accounts &amp; billing</summary>'+rows+'<p>'+quotaEscape(p.subscription.basis)+'</p>';
+  if (details.innerHTML !== html) details.innerHTML = html;
+  const toggle = section.querySelector('.details-toggle');
+  toggle.onclick = () => {details.open = !details.open};
+  details.ontoggle = () => toggle.setAttribute('aria-expanded',String(details.open));
+}
 const quotaStackedOriginalUpdate = updateQuotaHeader;
 updateQuotaHeader = function(section,p,range) {
   if (!p.stacked) return quotaStackedOriginalUpdate(section,p,range);
   section.dataset.stacked = p.provider;
+  if (p.google_pools) return quotaGoogleStackHeader(section, p);
   section.querySelector('.quota-reset-summary').textContent =
     p.stack_stale?`${p.stack_observed_total.toFixed(2)} observed units · ${p.stack_stale} stale`:
     `${p.stack_total == null ? 'Unknown' : p.stack_total.toFixed(2)} / ${Number(p.stack_capacity.toFixed(2))} weighted quota units`;
@@ -291,7 +389,7 @@ function quotaStackedControls() {
   const controls = document.querySelector('header .controls');
   const label = document.createElement('label');
   label.style.cssText='display:inline-flex;align-items:center;gap:5px;white-space:nowrap';
-  label.title='Switch between account plots and stacked provider plots. Single-account providers retain their original plot.';
+  label.title='Stack the other providers by account. Google accounts always share one chart.';
   label.innerHTML = '<input type="checkbox" data-show-stacked>Stack accounts';
   label.querySelector('input').checked=quotaStackedShowStacks;
   label.querySelector('input').onchange = e => {

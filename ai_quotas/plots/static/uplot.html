@@ -206,7 +206,7 @@ const emptyEl = document.getElementById('empty');
 const rangeEl = document.getElementById('range-nav');
 const charts = []; // {u, wrap, section, head, legend, strip, panel, sig, headSig, vendor}
 const range = createRangeController();
-const layout = createQuotaLayout('uplot', () => setCols(null, false));
+const layout = createQuotaLayout('uplot', (key) => (key === 'sessions' || key === 'reset') && window._quotaRawData ? render(window._quotaRawData) : setCols(null, false));
 let rangeNav = null;
 let applyingSpan = false;
 function axisMinMax() { return range.axisMinMax(); }
@@ -602,7 +602,7 @@ function makePlot(chart, width, height) {
             const dim = isDim(s) ? ' dim' : '';
             rows.push(
               `<div class="row${dim}"><i style="background:${s.color}"></i>` +
-              `${s.label} ${Number(y).toFixed(1)}%${chart.panel.stacked?quotaStackedHover(s,y,t):hoverExtra(s,y,t)}</div>`
+              `${esc(s.label)} ${Number(y).toFixed(1)}%${chart.panel.stacked?quotaStackedHover(s,y,t):hoverExtra(s,y,t)}</div>`
             );
           }
         }
@@ -634,9 +634,9 @@ function makePlot(chart, width, height) {
     opts.hooks.drawClear=opts.hooks.drawClear.filter(fn=>![draws.drawBurnTicks,draws.drawBudget,draws.drawInferred].includes(fn));
     opts.hooks.draw.unshift(u=>quotaStackedDrawGaps(u,chart.panel),draws.drawBudget,draws.drawInferred,draws.drawBurnTicks);
     chart.panel.series.forEach((s,i)=>{if(s.stack_stale)opts.series[i+1].dash=[4,4]});
-    opts.axes[1].label='weighted quota';
+    opts.axes[1].label=quotaStackedAxisLabel(chart.panel);
     opts.axes[1].splits=()=>quotaStackedTicks(chart.panel);
-    opts.axes[1].values=(u,vals)=>vals.map(quotaStackedUnit);
+    opts.axes[1].values=(u,vals)=>vals.map(v => quotaStackedUnit(chart.panel, v));
     opts.scales.y.range=[-chart.panel.stack_capacity,chart.panel.stack_capacity*101];
   }
   const u = new uPlot(opts, data, wrap);
@@ -727,7 +727,7 @@ function fillPanel(c, p) {
   c.panel = p;
   // header markup only changes when the subscription state does; keeping it
   // preserves an open <details> across refreshes
-  const headSig = [p.vendor, quotaDisplayTitle(p), quotaAccountUsername(p), p.subscription.provider, p.subscription.monthly_usd == null, p.subscription.basis].join('|');
+  const headSig = [p.vendor, quotaDisplayTitle(p), quotaAccountUsername(p), p.subscription.provider, p.subscription.monthly_usd == null, p.subscription.basis, p.google_pools?.join()].join('|');
   if (c.headSig !== headSig) { c.head.innerHTML = quotaHeader(p); c.headSig = headSig; }
   const legendHtml = p.series.filter(s => !isDim(s) || layout.sessions()).map(s =>
     `<span${isDim(s) ? ' class="dim"' : ''}><i style="background:${s.color}"></i>${esc(quotaSeriesLegend(p, s.label))}</span>`).join('') +
@@ -738,7 +738,7 @@ function fillPanel(c, p) {
     quotaScaleLegend(p);
   if (c.legend.innerHTML !== legendHtml) c.legend.innerHTML = legendHtml;
 
-  const sig = p.series.map(s => `${s.label}|${s.color}|${isDim(s)}`).join(',') + '|' + JSON.stringify(p.plot_scale || null);
+  const sig = p.series.map(s => `${s.label}|${s.color}|${isDim(s)}`).join(',') + '|' + JSON.stringify([p.plot_scale, p.google_pool, p.stack_capacity, p.series.map(s => s.stack_stale)]);
   if (c.u && c.sig !== sig) { c.u.destroy(); c.u = null; }
   c.sig = sig;
   if (c.u) c.u.setData(alignData(p.series), false);

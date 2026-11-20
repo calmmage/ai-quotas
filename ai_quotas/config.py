@@ -40,10 +40,12 @@ otherwise treated as empty: config never stops a sample.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tomllib
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -170,6 +172,29 @@ def ingest_sources() -> list[IngestSource]:
 
 def account_pin(provider: str) -> str | None:
     return _text(section("accounts").get(provider))
+
+
+def google_ai_billing(account: str | None) -> dict | None:
+    """Account-specific AI subscription evidence, independent of quota access tier."""
+    if not account:
+        return None
+    record = section("google_ai_billing").get(account.lower())
+    if not isinstance(record, dict):
+        return None
+    result = {key: value for key in ("description", "as_of", "plan")
+              if (value := _text(record.get(key)))}
+    expiry = record.get("valid_before")
+    if isinstance(expiry, date):
+        expiry = expiry.isoformat()
+    if expiry is not None:
+        try:
+            result["valid_before"] = date.fromisoformat(expiry).isoformat()
+        except (ValueError, TypeError):
+            return result or None
+    price = record.get("monthly_usd")
+    if type(price) in (int, float) and math.isfinite(price) and price >= 0:
+        result["monthly_usd"] = price
+    return result or None
 
 
 def account_labels() -> dict[str, str]:

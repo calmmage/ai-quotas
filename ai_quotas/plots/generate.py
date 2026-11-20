@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from ai_quotas.config import google_ai_billing as _google_ai_billing
 from ai_quotas.accounts import primary_accounts, split_accounts
 from ai_quotas.boosts import boost_badge, boost_states
 from ai_quotas.paths import samples_path
@@ -966,6 +967,7 @@ def _vendor_panel_payload(
         "model_limits": _agy_panel_observations(df, vendor, caps=True),
         "argon_quota": _agy_argon_quota(df, vendor),
         "declared_subscription": declared,
+        "google_ai_billing": _google_ai_billing(account) if provider == "agy" else None,
         "missing_windows": _agy_panel_observations(df, vendor, caps=False),
         "short_reading": _agy_short_reading(df, vendor),
         "account": ACCOUNT_VENDOR_ACCOUNT.get(vendor),

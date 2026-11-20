@@ -21,6 +21,11 @@ def test_real_stack_function_keeps_work_and_all_google_accounts_without_erasing_
         for i,label in enumerate(['personal','shared','work']):
             raw['panels'].append(panel(provider,label+'@example.com',500 if provider=='codex' and i==0 else 100 if i==1 else None,label))
     for i in range(3):raw['panels'].append(panel('agy',f'extra{i}@example.com',20,f'extra{i}',True))
+    google_panels = [p for p in raw['panels'] if p['provider'] == 'agy']
+    google_panels[0]['google_ai_billing'] = {'monthly_usd': 20}
+    google_panels[1]['google_ai_billing'] = {'monthly_usd': 0}
+    for p in google_panels[:2]:
+        p['series'].append({**p['series'][0], 'window': 'week_gemini_argon'})
     source=files('ai_quotas.plots.static').joinpath('stacked.js').read_text()
     script="""
 const raw=JSON.parse(require('fs').readFileSync(0,'utf8'));
@@ -29,6 +34,22 @@ let quotaLayoutRead=()=>null,quotaDisplayTitle=p=>p.title,quotaSeriesLegend=(p,s
 const quotaLastNumber=ys=>ys.findLast(Number.isFinite),window={addEventListener(){}};
 """+source+"""
 const p=quotaStackedStacks(raw),google=p.find(p=>p.provider==='agy'),codex=p.find(p=>p.provider==='codex');
+const assert = require('node:assert/strict');
+const promo = {monthly_usd:5, valid_before:'2026-12-17'};
+assert.equal(quotaGoogleBillingPrice(promo, '2026-12-16'), 5);
+assert.equal(quotaGoogleBillingPrice(promo, '2026-12-17'), null);
+assert.equal(quotaGoogleBillingPrice(promo, '2026-12-18'), null);
+assert.equal(google.stack_capacity, 1);
+assert.equal(google.stack_priced_usd, 20);
+assert.equal(google.series.at(-1).y.at(-1), 5);
+assert.equal(google.stack_accounts[1].price, 0);
+assert.equal(google.stack_accounts[2].price, null);
+assert.equal(quotaStackedUnit(google, 100), '100%');
+quotaGooglePool = 'week_gemini_argon';
+const argon = quotaStackedStacks(raw, true)[0];
+assert.equal(argon.stack_accounts.length, 6);
+assert.equal(argon.stack_missing, 4);
+assert.equal(argon.series.at(-1).y.at(-1), 5);
 console.log(JSON.stringify({work:p.every(p=>p.series.some(s=>s.stack_account==='work@example.com')),google:google.series.length-1,
  holes:p.some(p=>p.series.at(-1).y.some(v=>v==null)),marked:p.some(p=>p.series.some(s=>s.stack_state?.includes('interpolated'))),
  stale:google.stack_stale,untouched:JSON.stringify(raw)===original,weights:codex.series.slice(1).map(s=>s.stack_weight)}));
@@ -71,7 +92,7 @@ quotaStackedStacks = () => [
 ];
 const order = () => quotaOrderedPanels(quotaStackedPanels({panels})).map(p => p.vendor);
 const defaults = panels.map(p => p.vendor);
-assert.deepEqual(order(), defaults);
+assert.deepEqual(order(), defaults.map(v => v === 'Google' ? 'Stacked Google' : v));
 quotaStackedShowStacks = true;
 assert.deepEqual(order(), ['Stacked Claude', 'Stacked Codex', 'Grok', 'Stacked Google', 'Muse']);
 
@@ -79,7 +100,7 @@ const saved = ['Codex work', 'Grok', ...defaults.filter(v => !['Codex work', 'Gr
 preferences.set(QUOTA_ORDER_KEY, JSON.stringify(saved));
 assert.deepEqual(order(), ['Stacked Codex', 'Grok', 'Stacked Claude', 'Stacked Google', 'Muse']);
 quotaStackedShowStacks = false;
-assert.deepEqual(order(), saved);
+assert.deepEqual(order(), saved.map(v => v === 'Google' ? 'Stacked Google' : v));
 """
     result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
