@@ -34,6 +34,14 @@ from ai_quotas import subscriptions, api_tracking, config, google_billing
 HOST = (os.environ.get("AI_QUOTAS_DASH_HOST") or "").strip() or "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_INTERVAL = 15.0
+DEFAULT_IDLE_INTERVAL = 3600.0
+DEFAULT_VIEWER_TTL = 120.0
+IDLE_CODE_CHECK_S = 300.0
+WORKER_TIMEOUT_S = 180.0
+ENV_IDLE_INTERVAL = "AI_QUOTAS_DASH_IDLE_INTERVAL"
+ENV_VIEWER_TTL = "AI_QUOTAS_DASH_VIEWER_TTL"
+ENV_IN_PROCESS = "AI_QUOTAS_DASH_IN_PROCESS"
+HEALTH_PROBE_UA = "Calm-Health/"
 LIVE_NAME = "live.html"
 INDEX_NAME = "00_INDEX.html"
 META_NAME = "meta.json"
@@ -85,6 +93,16 @@ class DashHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 — stdlib name
         route = self.path.split("?", 1)[0]
+        _mark_viewer(self.server, self.headers.get("User-Agent", ""))
+        if route == "/api/ping":
+            self._json(200, {
+                "ok": True,
+                "viewer_active": True,
+                "refreshing": bool(getattr(self.server, "regen_in_progress", False)),
+                "dirty": _samples_dirty(self.server),
+                "generated_at": getattr(self.server, "last_generated_at", None),
+            })
+            return
         if route in ("/squares", "/squares/"):
             from ai_quotas.squares_web import squares_html_bytes
 
@@ -664,7 +682,17 @@ __STALE_JS__
     bar.textContent = s.text;
     bar.className = s.stale ? "on" : "";
   }
+  var pingOff = false;
+  function ping() {
+    if (pingOff || document.hidden) return;
+    try {
+      fetch("api/ping", {cache: "no-store"})
+        .then(function (r) { if (r.status === 404 || r.status === 405) pingOff = true; })
+        .catch(function () {});
+    } catch (e) {}
+  }
   function refresh() {
+    ping();
     try {
       fetch("meta.json", {cache: "no-store"})
         .then(function (r) { return r.ok ? r.json() : null; })
@@ -673,6 +701,8 @@ __STALE_JS__
     } catch (e) { render(); }
   }
   render();
+  ping();
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) ping(); });
   setInterval(refresh, 60000);
 })();
 </script>
@@ -821,13 +851,132 @@ def _load_ui_events(path: Path, limit: int = 100) -> list[dict]:
     return events[-limit:]
 
 
+class _WakeEvent(threading.Event):
+    """Event that also wakes the dash sleep loop whenever it is set."""
+
+    def __init__(self, wake: threading.Event) -> None:
+        super().__init__()
+        self._wake = wake
+
+    def set(self) -> None:
+        super().set()
+        self._wake.set()
+
+
+def _resolve_positive_float(value: float | None, env_name: str, default: float) -> float:
+    if value is not None:
+        return float(value)
+    raw = (os.environ.get(env_name) or "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return default
+
+
+def _env_truthy(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _mark_viewer(server, user_agent: str = "") -> None:
+    """Record an active human viewer and wake an idle dash loop."""
+    if HEALTH_PROBE_UA in (user_agent or ""):
+        return
+    now = time.monotonic()
+    with server.viewer_lock:
+        was_idle = (now - server.last_viewer_at) > server.viewer_ttl_s
+        server.last_viewer_at = now
+        should_wake = was_idle or (now - server.last_wake_at) >= 2.0
+        if should_wake:
+            server.last_wake_at = now
+    if should_wake:
+        server.wake_event.set()
+
+
+def _is_viewer_active(server, now: float | None = None) -> bool:
+    cur = time.monotonic() if now is None else now
+    with server.viewer_lock:
+        return (cur - server.last_viewer_at) <= server.viewer_ttl_s
+
+
+def _samples_dirty(server) -> bool:
+    samples = getattr(server, "samples_path", None)
+    last_fp = getattr(server, "last_samples_fp", None)
+    if samples is None or last_fp is None:
+        return False
+    try:
+        return samples_mtime(Path(samples)) != last_fp
+    except Exception:
+        return False
+
+
+def _run_generate_plots(
+    *,
+    samples: Path,
+    out_dir: Path,
+    engines: tuple[str, ...],
+    in_process: bool = False,
+) -> dict:
+    """Generate plots in a short-lived worker subprocess so RAM returns to the OS."""
+    if in_process:
+        from ai_quotas.plots.generate import generate_plots
+
+        return generate_plots(samples=samples, out_dir=out_dir, engines=engines)
+
+    from ai_quotas.plots._worker import MISSING_PREFIX, RESULT_PREFIX
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "ai_quotas.plots._worker",
+        "--samples",
+        str(samples),
+        "--out",
+        str(out_dir),
+        "--engines",
+        ",".join(engines),
+    ]
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=WORKER_TIMEOUT_S,
+        check=False,
+    )
+    if proc.returncode == 3:
+        msg = next(
+            (line.removeprefix(MISSING_PREFIX) for line in proc.stderr.splitlines() if line.startswith(MISSING_PREFIX)),
+            str(samples),
+        )
+        raise FileNotFoundError(msg)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"worker exited {proc.returncode}").strip()
+        raise RuntimeError(detail.splitlines()[-1] if detail else f"worker exited {proc.returncode}")
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith(RESULT_PREFIX):
+            return json.loads(line.removeprefix(RESULT_PREFIX))
+    raise RuntimeError("plot worker exited 0 without result payload")
+
+
 def make_server(directory: Path, port: int) -> ThreadingHTTPServer:
     """Bind ``127.0.0.1:port`` (port 0 = ephemeral). Raises OSError on bind failure."""
     handler = partial(DashHandler, directory=str(directory))
     server = ThreadingHTTPServer((HOST, port), handler)
     server.settings_token = secrets.token_urlsafe(32)
     server.settings_lock = threading.Lock()
-    server.settings_changed = threading.Event()
+    server.wake_event = threading.Event()
+    server.settings_changed = _WakeEvent(server.wake_event)
+    server.viewer_lock = threading.Lock()
+    server.viewer_ttl_s = DEFAULT_VIEWER_TTL
+    server.last_viewer_at = float("-inf")
+    server.last_wake_at = float("-inf")
+    server.regen_in_progress = False
+    server.last_samples_fp = None
+    server.last_generated_at = None
     server.sample_lock = threading.Lock()
     server.sample_wait_s = SAMPLE_WAIT_S
     server.sample_provider = None  # tests inject a probe; None calls the real adapters
@@ -918,6 +1067,22 @@ class AfterRegenHook:
             thread.join(timeout)
 
 
+def _patch_squares_warnings(out_dir: Path, refresh_state) -> None:
+    if refresh_state is None:
+        return
+    data_path = out_dir / "squares" / "data.json"
+    if not data_path.is_file():
+        return
+    try:
+        payload = json.loads(data_path.read_text(encoding="utf-8"))
+        before = json.dumps(payload, sort_keys=True)
+        refresh_state.apply_warnings(payload)
+        if json.dumps(payload, sort_keys=True) != before:
+            _write_atomic(data_path, json.dumps(payload))
+    except (OSError, ValueError):
+        pass
+
+
 def _stamp(
     out_dir: Path,
     interval: float,
@@ -925,15 +1090,20 @@ def _stamp(
     *,
     samples: Path | None = None,
     refresh_state=None,
+    generated_at: str | None = None,
+    write_squares: bool = True,
 ) -> Path:
     """Freshness stamp: ``meta.json`` first, then ``live.html`` carrying the same
     ``generated_at`` (a mirror never sees a live page newer than its meta).
     Open engine pages see the new ``generated_at`` on their next poll and
     re-fetch ``panels.json``."""
-    from ai_quotas.squares_web import write_squares_static
+    stamp = generated_at or utc_stamp()
+    if write_squares:
+        from ai_quotas.squares_web import write_squares_static
 
-    stamp = utc_stamp()
-    write_squares_static(out_dir, samples, refresh_state=refresh_state)
+        write_squares_static(out_dir, samples, refresh_state=refresh_state)
+    else:
+        _patch_squares_warnings(out_dir, refresh_state)
     write_meta(out_dir, generated_at=stamp, interval=interval, sampled_at=sampled_at)
     live = write_live_page(out_dir, interval=interval, generated_at=stamp)
     return live
@@ -956,6 +1126,42 @@ def _code_mtime() -> float:
     return latest
 
 
+def _next_wait_s(
+    *,
+    now_m: float,
+    viewer_active: bool,
+    has_samples: bool,
+    interval: float,
+    last_idle_check: float,
+    idle_s: float,
+    last_hc: float,
+    hc_every: float,
+    last_code_check: float,
+) -> float:
+    if viewer_active or not has_samples:
+        return interval
+    next_idle = max(0.0, (last_idle_check + idle_s) - now_m)
+    next_hc = max(0.0, (last_hc + hc_every) - now_m) if hc_every > 0 and last_hc > 0 else hc_every
+    next_code = max(0.0, (last_code_check + IDLE_CODE_CHECK_S) - now_m)
+    return max(0.2, min(next_idle, next_hc, next_code))
+
+
+def _maybe_reexec(httpd, code_mtime: float) -> bool:
+    if _code_mtime() <= code_mtime:
+        return False
+    # Finish the browser read and deliver it to the polling dashboard.
+    with httpd.reset_lock:
+        if (any(job.get("running") for job in httpd.reset_jobs.values())
+                or time.monotonic() - httpd.reset_finished < 6):
+            return True
+    print("code changed — reexec")
+    sys.stdout.flush()
+    argv = list(getattr(sys, "orig_argv", [sys.executable, *sys.argv]))
+    argv[0] = sys.executable
+    os.execv(sys.executable, argv)
+    return False
+
+
 def run_dash(
     *,
     samples: Path,
@@ -965,15 +1171,19 @@ def run_dash(
     engines: tuple[str, ...],
     open_browser: bool = False,
     after_regen: str | None = None,
+    idle_interval: float | None = None,
+    viewer_ttl: float | None = None,
+    in_process: bool | None = None,
 ) -> int:
-    """Generate, serve on 127.0.0.1, and regenerate when samples change.
+    """Generate, serve on 127.0.0.1, and regenerate on demand when viewers look.
 
-    ``after_regen``: shell command fired after every successful generation
-    (including the first) — e.g. the launchpad mirror script that pushes the
-    plots dir to the cloud node.
+    When no viewer is active, the loop sleeps at 0% CPU and refreshes at most
+    once per ``idle_interval`` (default 1 h, only if samples/settings changed)
+    so local ``panels.json`` consumers and cloud mirrors stay fresh. Each
+    regeneration runs in a short-lived worker subprocess so plot RAM returns
+    to the OS immediately.
     """
-    from ai_quotas.plots.generate import generate_plots
-    from ai_quotas.plots.prep import default_plots_dir
+    from ai_quotas.paths import database_path, plots_dir
 
     if interval <= 0:
         print("interval must be > 0", file=sys.stderr)
@@ -982,7 +1192,14 @@ def run_dash(
         print("port must be 0..65535", file=sys.stderr)
         return 1
 
-    dest = Path(out_dir) if out_dir is not None else default_plots_dir()
+    idle_s = _resolve_positive_float(idle_interval, ENV_IDLE_INTERVAL, DEFAULT_IDLE_INTERVAL)
+    viewer_ttl_s = _resolve_positive_float(viewer_ttl, ENV_VIEWER_TTL, DEFAULT_VIEWER_TTL)
+    use_in_process = in_process if in_process is not None else _env_truthy(ENV_IN_PROCESS)
+    if idle_s <= 0 or viewer_ttl_s <= 0:
+        print("idle_interval and viewer_ttl must be > 0", file=sys.stderr)
+        return 1
+
+    dest = Path(out_dir) if out_dir is not None else plots_dir()
     dest.mkdir(parents=True, exist_ok=True)
     # Bind first so `make deploy` can probe the port while the first generate runs.
     try:
@@ -991,8 +1208,7 @@ def run_dash(
         print(f"bind failed: {HOST}:{port}: {e}", file=sys.stderr)
         return 1
 
-    from ai_quotas.paths import database_path
-
+    httpd.viewer_ttl_s = viewer_ttl_s
     httpd.reset_checks_enabled = Path(samples).resolve() == database_path().resolve()
     httpd.samples_path = Path(samples)
     actual_port = int(httpd.server_address[1])
@@ -1002,7 +1218,7 @@ def run_dash(
 
     def _serve() -> None:
         ready.set()
-        httpd.serve_forever(poll_interval=0.3)
+        httpd.serve_forever(poll_interval=1.0)
 
     thread = threading.Thread(target=_serve, name="ai-quotas-dash", daemon=True)
     thread.start()
@@ -1019,10 +1235,23 @@ def run_dash(
     # plots are being built must still trigger another pass; sampling the
     # fingerprint afterwards hides that write for the rest of the interval.
     last = samples_mtime(samples)
+    httpd.last_samples_fp = last
     last_settings = subscriptions.load_config()
     try:
-        result = generate_plots(samples=samples, out_dir=dest, engines=engines)
-        _stamp(dest, interval, result.get("sampled_at"), samples=samples, refresh_state=httpd.squares_refresh)
+        httpd.regen_in_progress = True
+        try:
+            result = _run_generate_plots(
+                samples=samples, out_dir=dest, engines=engines, in_process=use_in_process,
+            )
+            stamp = utc_stamp()
+            _stamp(
+                dest, interval, result.get("sampled_at"),
+                samples=samples, refresh_state=httpd.squares_refresh,
+                generated_at=stamp, write_squares=use_in_process,
+            )
+            httpd.last_generated_at = stamp
+        finally:
+            httpd.regen_in_progress = False
         print(f"INDEX {result['index']}")
         print(f"URL   {url}")
         sys.stdout.flush()
@@ -1055,23 +1284,39 @@ def run_dash(
     # the process uncaught (rc -2).
     try:
         code_mtime = _code_mtime()
+        last_code_check = time.monotonic()
+        last_idle_check = last_code_check
         _heartbeat()
         while True:
-            settings_changed = httpd.settings_changed.wait(interval)
-            httpd.settings_changed.clear()
+            now_m = time.monotonic()
+            wait_s = _next_wait_s(
+                now_m=now_m,
+                viewer_active=_is_viewer_active(httpd, now_m),
+                has_samples=last is not None,
+                interval=interval,
+                last_idle_check=last_idle_check,
+                idle_s=idle_s,
+                last_hc=last_hc,
+                hc_every=every,
+                last_code_check=last_code_check,
+            )
+            woken = httpd.wake_event.wait(wait_s)
+            httpd.wake_event.clear()
+            settings_changed = httpd.settings_changed.is_set()
+            if settings_changed:
+                httpd.settings_changed.clear()
+            now_m = time.monotonic()
             _heartbeat()
-            now_code = _code_mtime()
-            if now_code > code_mtime:
-                # Finish the browser read and deliver it to the polling dashboard.
-                with httpd.reset_lock:
-                    if (any(job.get("running") for job in httpd.reset_jobs.values())
-                            or time.monotonic() - httpd.reset_finished < 6):
-                        continue
-                print("code changed — reexec")
-                sys.stdout.flush()
-                argv = list(getattr(sys, "orig_argv", [sys.executable, *sys.argv]))
-                argv[0] = sys.executable
-                os.execv(sys.executable, argv)
+            viewer_active = _is_viewer_active(httpd, now_m)
+            if viewer_active or woken or (now_m - last_code_check) >= IDLE_CODE_CHECK_S:
+                last_code_check = now_m
+                if _maybe_reexec(httpd, code_mtime):
+                    continue
+            idle_due = (now_m - last_idle_check) >= idle_s
+            if not (settings_changed or viewer_active or last is None or idle_due):
+                continue
+            if idle_due:
+                last_idle_check = now_m
             now = samples_mtime(samples)
             if now is None:
                 continue
@@ -1082,10 +1327,24 @@ def run_dash(
                 current_settings = subscriptions.load_config()
                 if now == last and current_settings == last_settings and not settings_changed:
                     continue
-                result = generate_plots(samples=samples, out_dir=dest, engines=engines)
-                _stamp(dest, interval, result.get("sampled_at"))
+                httpd.regen_in_progress = True
+                try:
+                    result = _run_generate_plots(
+                        samples=samples, out_dir=dest, engines=engines, in_process=use_in_process,
+                    )
+                    stamp = utc_stamp()
+                    _stamp(
+                        dest, interval, result.get("sampled_at"),
+                        samples=samples, refresh_state=httpd.squares_refresh,
+                        generated_at=stamp, write_squares=use_in_process,
+                    )
+                    httpd.last_generated_at = stamp
+                finally:
+                    httpd.regen_in_progress = False
                 last = now
+                httpd.last_samples_fp = now
                 last_settings = current_settings
+                last_idle_check = time.monotonic()
                 print(f"regen {time.strftime('%Y-%m-%dT%H:%M:%S')}")
                 sys.stdout.flush()
                 if hook is not None:

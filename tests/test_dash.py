@@ -1167,3 +1167,259 @@ def test_ui_event_log_persists_and_logs_failures(tmp_path):
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=3)
+
+
+def test_dash_idle_skips_regen_until_ping_wakes_and_uses_worker(tmp_path):
+    """On-demand dash: idle DB changes do not regen; /api/ping wakes it immediately."""
+    pytest.importorskip("pandas")
+    import json
+    import shutil
+    import signal
+    import time
+
+    samples = tmp_path / "samples.jsonl"
+    shutil.copy(FIXTURE, samples)
+    out = tmp_path / "plots"
+    marker = tmp_path / "hook.log"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            "-m",
+            "ai_quotas",
+            "--samples",
+            str(samples),
+            "dash",
+            "--out",
+            str(out),
+            "--port",
+            "0",
+            "--interval",
+            "0.4",
+            "--idle-interval",
+            "3600",
+            "--viewer-ttl",
+            "60",
+            "--engine",
+            "plotly",
+            "--after-regen",
+            f"echo x >> '{marker}'",
+        ],
+        cwd=REPO,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+    )
+    buf: list[str] = []
+
+    def _lines() -> int:
+        return len(marker.read_text().splitlines()) if marker.is_file() else 0
+
+    try:
+        assert proc.stdout is not None
+        url = None
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line and proc.poll() is not None:
+                break
+            buf.append(line)
+            if line.startswith("URL"):
+                url = line.split(None, 1)[1].strip()
+                break
+        assert url, "".join(buf)
+        base = url.rsplit("/", 1)[0]
+        # Wait for initial hook (1)
+        end = time.monotonic() + 15
+        while time.monotonic() < end and _lines() < 1:
+            time.sleep(0.1)
+        assert _lines() == 1
+        # Append a sample while nobody is looking — must NOT regen while idle!
+        last_line = samples.read_text(encoding="utf-8").rstrip("\n").splitlines()[-1]
+        with samples.open("a", encoding="utf-8") as fh:
+            fh.write(last_line + "\n")
+        time.sleep(1.5)
+        assert _lines() == 1, f"idle dash regenerated without a viewer: {''.join(buf)}"
+        # Calm-Health probe must NOT wake regen either.
+        req = urllib.request.Request(f"{base}/api/ping", headers={"User-Agent": "Calm-Health/1"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+        time.sleep(1.0)
+        assert _lines() == 1, "health probe should not wake viewer regen"
+        # Real viewer ping via /api/ping (like nginx /quotas/api/ping) wakes regen immediately.
+        with urllib.request.urlopen(f"{base}/api/ping", timeout=5) as resp:
+            ping = json.loads(resp.read().decode("utf-8"))
+        assert ping["ok"] is True
+        assert ping["dirty"] is True or ping["refreshing"] is True
+        end = time.monotonic() + 20
+        while time.monotonic() < end and _lines() < 2:
+            time.sleep(0.15)
+        assert _lines() >= 2, f"ping did not wake regen: {''.join(buf)}"
+        # Subsequent ping with unchanged DB must report dirty=False and not regen again.
+        time.sleep(0.8)
+        before_noop = _lines()
+        with urllib.request.urlopen(f"{base}/api/ping", timeout=5) as resp:
+            ping2 = json.loads(resp.read().decode("utf-8"))
+        assert ping2["dirty"] is False
+        time.sleep(1.0)
+        assert _lines() == before_noop
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            raise
+    assert proc.returncode == 0, "".join(buf)
+
+
+def test_dash_idle_interval_refreshes_stale_panels_without_viewer(tmp_path):
+    """Even with no viewer, dash refreshes once idle_interval elapses if DB changed."""
+    pytest.importorskip("pandas")
+    import shutil
+    import signal
+    import time
+
+    samples = tmp_path / "samples.jsonl"
+    shutil.copy(FIXTURE, samples)
+    out = tmp_path / "plots"
+    marker = tmp_path / "hook.log"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            "-m",
+            "ai_quotas",
+            "--samples",
+            str(samples),
+            "dash",
+            "--out",
+            str(out),
+            "--port",
+            "0",
+            "--interval",
+            "0.4",
+            "--idle-interval",
+            "1.2",
+            "--engine",
+            "plotly",
+            "--after-regen",
+            f"echo x >> '{marker}'",
+        ],
+        cwd=REPO,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+    )
+    buf: list[str] = []
+
+    def _lines() -> int:
+        return len(marker.read_text().splitlines()) if marker.is_file() else 0
+
+    try:
+        assert proc.stdout is not None
+        url = None
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line and proc.poll() is not None:
+                break
+            buf.append(line)
+            if line.startswith("URL"):
+                url = line.split(None, 1)[1].strip()
+                break
+        assert url, "".join(buf)
+        end = time.monotonic() + 15
+        while time.monotonic() < end and _lines() < 1:
+            time.sleep(0.1)
+        assert _lines() == 1
+        last_line = samples.read_text(encoding="utf-8").rstrip("\n").splitlines()[-1]
+        with samples.open("a", encoding="utf-8") as fh:
+            fh.write(last_line + "\n")
+        end = time.monotonic() + 20
+        while time.monotonic() < end and _lines() < 2:
+            time.sleep(0.15)
+        assert _lines() >= 2, f"idle_interval did not trigger refresh: {''.join(buf)}"
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            raise
+    assert proc.returncode == 0, "".join(buf)
+
+
+def test_live_refresh_ping_url_fast_poll_and_404_disable():
+    """live_refresh.js pings pingUrl when visible, speeds up when dirty, and disables on 404."""
+    js = (REPO / "ai_quotas/plots/static/live_refresh.js").read_text(encoding="utf-8")
+    script = js + r"""
+(async () => {
+  let meta = {generated_at: "A", poll_interval_s: 30};
+  let data = {shell_version: "v1", panels: []};
+  let pingStatus = 200, pingBody = {ok: true, dirty: true, refreshing: false};
+  let pingCalls = 0, hidden = false, timers = [];
+  const fetchImpl = async (url) => {
+    if (url.endsWith("ping")) {
+      pingCalls++;
+      return {ok: pingStatus === 200, status: pingStatus, json: async () => pingBody};
+    }
+    if (url.endsWith("meta.json")) return {ok: true, status: 200, json: async () => meta};
+    if (url.endsWith("panels.json")) return {ok: true, status: 200, json: async () => data};
+    return {ok: false, status: 404, json: async () => ({})};
+  };
+  const p = createLivePoller({
+    fetchImpl, metaUrl: "../meta.json", dataUrl: "../panels.json", pingUrl: "../api/ping",
+    shellVersion: "v1", onData: () => {}, hidden: () => hidden, fastRefreshMs: 4000,
+    setTimeoutImpl: (fn, ms) => { timers.push([fn, ms]); return timers.length; },
+    clearTimeoutImpl: () => {},
+  });
+  await p.start();
+  const out = {
+    pingsAfterStart: pingCalls,
+    fastDelay: timers[timers.length - 1][1],
+  };
+  pingBody = {ok: true, dirty: false, refreshing: false};
+  meta = {generated_at: "B", poll_interval_s: 30};
+  await timers.pop()[0]();
+  out.normalDelay = timers[timers.length - 1][1];
+  hidden = true;
+  const beforeHidden = pingCalls;
+  await timers.pop()[0]();
+  out.pingsWhileHidden = pingCalls - beforeHidden;
+  hidden = false;
+  pingStatus = 404;
+  await timers.pop()[0]();
+  out.disabledAfter404 = p._state().pingDisabled;
+  const after404 = pingCalls;
+  await timers.pop()[0]();
+  out.pingsAfterDisable = pingCalls - after404;
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    out = __import__("json").loads(proc.stdout.strip().splitlines()[-1])
+    assert out["pingsAfterStart"] == 1
+    assert out["fastDelay"] == 4000
+    assert out["normalDelay"] == 30000
+    assert out["pingsWhileHidden"] == 0
+    assert out["disabledAfter404"] is True
+    assert out["pingsAfterDisable"] == 0
+
+
+def test_storage_fingerprint_read_only_sqlite(tmp_path):
+    """fingerprint() reads an existing SQLite DB without mutating it."""
+    from ai_quotas.storage import append_samples, fingerprint
+
+    db = tmp_path / "q.sqlite3"
+    append_samples(db, [{"ts": "2026-12-08T01:00:00Z", "provider": "claude", "window": "week", "status": "ok", "used_percent": 10.0}])
+    fp1 = fingerprint(db, kind="samples")
+    assert fp1 == ("sqlite", 1, 1, 0, 0, 0, 0)
+    append_samples(db, [{"ts": "2026-12-08T01:30:00Z", "provider": "claude", "window": "week", "status": "ok", "used_percent": 12.0}])
+    fp2 = fingerprint(db, kind="samples")
+    assert fp2 == ("sqlite", 2, 2, 0, 0, 0, 0)
+    assert fp1 != fp2

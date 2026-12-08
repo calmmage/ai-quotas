@@ -22,12 +22,16 @@ function shellOutdated(shellVersion, data) {
 function createLivePoller(opts) {
   // opts: fetchImpl, metaUrl, dataUrl, shellVersion, onData(data, {initial}),
   //       onOutdated(), isBusy() (dialog open), hidden() (tab in background),
+  //       pingUrl (optional viewer heartbeat for on-demand local dash),
   //       fallbackMs, setTimeoutImpl / clearTimeoutImpl (tests)
   var fetchImpl = opts.fetchImpl;
   var setT = opts.setTimeoutImpl || function (fn, ms) { return setTimeout(fn, ms); };
   var clearT = opts.clearTimeoutImpl || function (id) { clearTimeout(id); };
   var seen = null, timer = null, stopped = false, outdated = false;
   var delay = opts.fallbackMs || 15000;
+  var pingDisabled = !opts.pingUrl;
+  var fastMs = opts.fastRefreshMs || 4000;
+  var fastNext = false;
 
   function getJson(url) {
     return fetchImpl(url, { cache: 'no-cache' }).then(function (r) {
@@ -35,6 +39,17 @@ function createLivePoller(opts) {
       if (!r.ok) throw new Error(url + ' ' + r.status);
       return r.json();
     });
+  }
+  function sendPing() {
+    if (pingDisabled || (opts.hidden && opts.hidden())) return Promise.resolve(null);
+    return fetchImpl(opts.pingUrl, { cache: 'no-store' }).then(function (r) {
+      if (r.status === 404 || r.status === 405) { pingDisabled = true; return null; }
+      if (!r.ok) return null;
+      return r.json().catch(function () { return null; });
+    }).then(function (p) {
+      if (p && (p.refreshing || p.dirty)) fastNext = true;
+      return p;
+    }).catch(function () { return null; });
   }
   function canUseGz(url) {
     if (typeof location === 'undefined' || typeof DecompressionStream !== 'function' || typeof Response !== 'function') return false;
@@ -72,16 +87,23 @@ function createLivePoller(opts) {
   function schedule() {
     if (stopped) return;
     clearT(timer);
-    timer = setT(tick, delay);
+    var nextDelay = fastNext ? Math.min(delay, fastMs) : delay;
+    fastNext = false;
+    timer = setT(tick, nextDelay);
   }
   function tick() {
     if (opts.hidden && opts.hidden()) { schedule(); return Promise.resolve(false); }
     var changed = false;
-    return readMeta().then(function (m) {
+    return sendPing().then(function () {
+      return readMeta();
+    }).then(function (m) {
       if (!m) return;
       changed = metaChanged(seen, m);
       seen = m.generated_at || seen;
-      if (changed) return loadData(false);
+      if (changed) {
+        fastNext = false;
+        return loadData(false);
+      }
     }).catch(function () {}).then(function () {
       maybeReload();
       schedule();
@@ -91,9 +113,10 @@ function createLivePoller(opts) {
   function start() {
     // meta first: a regeneration landing between the two fetches is then
     // caught on the next tick instead of waiting for the one after
+    var ping = sendPing();
     var meta = readMeta().then(function (m) { if (m) seen = m.generated_at || null; }).catch(function () {});
     var data = loadData(true);
-    return Promise.all([meta, data]).then(function (r) { maybeReload(); schedule(); return r[1]; });
+    return Promise.all([ping, meta, data]).then(function (r) { maybeReload(); schedule(); return r[2]; });
   }
   function refresh() {
     return loadData(false).then(function (d) { maybeReload(); return d; });
@@ -105,5 +128,5 @@ function createLivePoller(opts) {
   }
   function stop() { stopped = true; clearT(timer); }
   return { start: start, refresh: refresh, wake: wake, stop: stop,
-           _state: function () { return { seen: seen, delay: delay, stopped: stopped, outdated: outdated }; } };
+           _state: function () { return { seen: seen, delay: delay, stopped: stopped, outdated: outdated, pingDisabled: pingDisabled }; } };
 }

@@ -1569,6 +1569,16 @@ def _cmd_sample(args: argparse.Namespace, path: Path) -> int:
         for step in ("spool", "push"):
             if sent[step].startswith("error"):
                 print(f"  {step} {sent[step]}", file=sys.stderr)
+    owned_results: list[dict[str, Any]] = []
+    if not args.no_append and not getattr(args, "no_owned", False):
+        from ai_quotas import sampler
+        from ai_quotas.storage import is_database
+
+        if sampler_node or is_database(path):
+            owned_results = sampler.tick_all(
+                providers=providers,
+                database=path if is_database(path) else None,
+            )
     if not args.no_append and not getattr(args, "no_ingest", False) and not sampler_node:
         from ai_quotas import spool
         from ai_quotas.storage import is_database
@@ -1594,6 +1604,11 @@ def _cmd_sample(args: argparse.Namespace, path: Path) -> int:
             src = source_text({"account": r.get("account"), "device": r.get("device")})
             src = f"  [{src}]" if src else ""
             print(f"  {r.get('provider')}/{r.get('window')}: {status} {pct_s}{src}{extra}")
+        if owned_results:
+            from ai_quotas.sampler import format_tick
+
+            for res in owned_results:
+                print(f"  owned {format_tick(res)}")
         if spend_info.get("error"):
             print(f"  spend harvest skipped: {spend_info['error']}")
         else:
@@ -2072,16 +2087,16 @@ def _cmd_squares(args: argparse.Namespace, path: Path) -> int:
 
 def _cmd_dash(args: argparse.Namespace, path: Path) -> int:
     """Generate dashboards and serve them locally until Ctrl-C."""
-    try:
-        from ai_quotas.plots.dash import run_dash
-        from ai_quotas.plots.generate import generate_plots  # noqa: F401
-    except ImportError as e:
+    import importlib.util
+
+    if importlib.util.find_spec("pandas") is None:
         print(
             "plot extras missing — install with: uv sync --extra plot\n"
-            f"  ({e})",
+            "  (No module named 'pandas')",
             file=sys.stderr,
         )
         return 2
+    from ai_quotas.plots.dash import run_dash
 
     # Use root --samples / env / default via `path` from main() — do not
     # redeclare --samples on this subparser (it clobbers the root flag).
@@ -2100,6 +2115,8 @@ def _cmd_dash(args: argparse.Namespace, path: Path) -> int:
         engines=engines,
         open_browser=args.open,
         after_regen=after,
+        idle_interval=getattr(args, "idle_interval", None),
+        viewer_ttl=getattr(args, "viewer_ttl", None),
     )
 
 
@@ -2354,6 +2371,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-ingest",
         action="store_true",
         help="hub: skip importing configured sampler spools before alerts",
+    )
+    p_sample.add_argument(
+        "--no-owned",
+        action="store_true",
+        help="skip sampling owned logins (~/.config/ai-quotas/logins/)",
     )
 
     p_alert = sub.add_parser(
@@ -2657,7 +2679,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--interval",
         type=float,
         default=15,
-        help="seconds between database change checks (default: 15)",
+        help="seconds between database change checks while a viewer is active (default: 15)",
+    )
+    p_dash.add_argument(
+        "--idle-interval",
+        type=float,
+        default=None,
+        help="max seconds between background refreshes when idle (default: 3600; env AI_QUOTAS_DASH_IDLE_INTERVAL)",
+    )
+    p_dash.add_argument(
+        "--viewer-ttl",
+        type=float,
+        default=None,
+        help="seconds a viewer stays active after a page/ping request (default: 120; env AI_QUOTAS_DASH_VIEWER_TTL)",
     )
     p_dash.add_argument(
         "--open",

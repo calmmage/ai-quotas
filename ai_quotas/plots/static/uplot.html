@@ -969,7 +969,7 @@ function boot() {
   });
   const poller = createLivePoller({
     fetchImpl: (url, init) => fetch(url, init),
-    metaUrl: META_URL, dataUrl: DATA_URL, shellVersion: SHELL_VERSION,
+    metaUrl: META_URL, dataUrl: DATA_URL, pingUrl: '../api/ping', shellVersion: SHELL_VERSION,
     onData: data => { libReady.then(() => render(data)); },
     onOutdated: () => location.reload(),
     isBusy: () => !!document.querySelector('dialog[open]') || !!window.quotaSettingsPending,

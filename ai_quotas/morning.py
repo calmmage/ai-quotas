@@ -178,6 +178,30 @@ def format_caption(*, today: datetime, left: str, alerts: list[dict[str, Any]], 
     return out + fold(kept)
 
 
+def _refresh_panels_if_stale(
+    *,
+    path: str | Path | None,
+    panels_file: str | Path | None,
+    moment: datetime,
+) -> dict[str, Any] | None:
+    doc = load_panels(panels_file, now=moment)
+    if doc is not None or panels_file is not None or path is not None:
+        return doc
+    # Live morning run after overnight sleep: refresh panels.json once on demand
+    # if the idle dashboard has not written a fresh copy in the last 6 hours.
+    src = samples_path()
+    if not src.is_file():
+        return None
+    try:
+        from ai_quotas.paths import plots_dir
+        from ai_quotas.plots.generate import generate_plots
+
+        generate_plots(samples=src, out_dir=plots_dir(), engines=())
+    except Exception:
+        return None
+    return load_panels(None, now=moment)
+
+
 def build(*, path: str | Path | None = None, state_file: str | Path | None = None,
           now: datetime | None = None, panels_file: str | Path | None = None,
           include_photos: bool = True, since: datetime | None = None) -> dict[str, Any]:
@@ -191,7 +215,7 @@ def build(*, path: str | Path | None = None, state_file: str | Path | None = Non
     result = core.evaluate(primary_only(all_samples, all_samples), now=moment)
     since_alerts = (local.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1))
     alerts = read_log(state_file, since=since_alerts.astimezone(timezone.utc))
-    doc = load_panels(panels_file, now=moment)
+    doc = _refresh_panels_if_stale(path=path, panels_file=panels_file, moment=moment)
     stacks = build_stacks(doc)
     if include_photos:
         photos, shown = _photos(all_samples, stacks, moment, tz)

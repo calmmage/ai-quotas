@@ -876,6 +876,26 @@ def save_harvest_cursor(path: str | Path, cursor: dict[str, Any]) -> None:
             )
 
 
+def _fingerprint_query(conn: sqlite3.Connection, kind: str) -> tuple[Any, ...]:
+    table = "quota_samples" if kind == "samples" else "spend_turns"
+    row = conn.execute(f"SELECT count(*), max(id) FROM {table}").fetchone()
+    if kind == "samples":
+        # reset-credit / boost rows land a moment after the quota rows of
+        # the same tick; the dash must regenerate for them too.
+        extra = conn.execute("SELECT count(*), max(id) FROM reset_credits").fetchone()
+        boosts = conn.execute("SELECT count(*), max(id) FROM boosts").fetchone()
+        return (
+            "sqlite",
+            int(row[0]),
+            int(row[1] or 0),
+            int(extra[0]),
+            int(extra[1] or 0),
+            int(boosts[0]),
+            int(boosts[1] or 0),
+        )
+    return ("sqlite", int(row[0]), int(row[1] or 0))
+
+
 def fingerprint(path: str | Path, *, kind: str = "samples") -> tuple[Any, ...] | None:
     p = Path(path).expanduser()
     if not p.is_file():
@@ -883,24 +903,17 @@ def fingerprint(path: str | Path, *, kind: str = "samples") -> tuple[Any, ...] |
     if not is_database(p):
         stat = p.stat()
         return ("file", int(stat.st_mtime_ns), int(stat.st_size))
-    table = "quota_samples" if kind == "samples" else "spend_turns"
+    # Read-only fast path: avoids WAL/schema PRAGMAs and write locks on polls.
+    try:
+        conn = sqlite3.connect(f"file:{p.resolve()}?mode=ro", uri=True, timeout=5.0)
+        try:
+            return _fingerprint_query(conn, kind)
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        pass
     with _database(p) as conn:
-        row = conn.execute(f"SELECT count(*), max(id) FROM {table}").fetchone()
-        if kind == "samples":
-            # reset-credit / boost rows land a moment after the quota rows of
-            # the same tick; the dash must regenerate for them too.
-            extra = conn.execute("SELECT count(*), max(id) FROM reset_credits").fetchone()
-            boosts = conn.execute("SELECT count(*), max(id) FROM boosts").fetchone()
-            return (
-                "sqlite",
-                int(row[0]),
-                int(row[1] or 0),
-                int(extra[0]),
-                int(extra[1] or 0),
-                int(boosts[0]),
-                int(boosts[1] or 0),
-            )
-    return ("sqlite", int(row[0]), int(row[1] or 0))
+        return _fingerprint_query(conn, kind)
 
 
 def _legacy_seen(

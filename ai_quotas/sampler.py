@@ -161,9 +161,13 @@ def spool_borrowed(
 
 def hc_url(login: owned.Login) -> str:
     """Per-login check ``<prefix><login>``; '' when no ping key is set."""
-    from ai_quotas.notify import DEFAULT_HC_BASE, ENV_HC_BASE, ENV_HC_PING_KEY, env_or_dotenv
+    from ai_quotas.notify import DEFAULT_HC_BASE, ENV_HC_BASE, ENV_HC_PING_KEY, _calmmage_key, env_or_dotenv
 
-    key = env_or_dotenv("AI_QUOTAS_HC_PING_KEY") or env_or_dotenv(ENV_HC_PING_KEY)
+    key = (
+        env_or_dotenv("AI_QUOTAS_HC_PING_KEY")
+        or env_or_dotenv(ENV_HC_PING_KEY)
+        or _calmmage_key(ENV_HC_PING_KEY)
+    )
     if not key:
         return ""
     base = (env_or_dotenv(ENV_HC_BASE) or DEFAULT_HC_BASE).rstrip("/")
@@ -236,6 +240,33 @@ def tick(
     owned.update_state(login, **state)
     out["ping"] = ping(login, bool(out.get("ok")))
     return out
+
+
+def tick_all(
+    providers: tuple[str, ...] | list[str] | None = None,
+    *,
+    mode: str | None = None,
+    database: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Sample every discovered owned login in turn, isolating per-login errors."""
+    wanted = set(providers) if providers else None
+    logins, _ = owned.discover()
+    results: list[dict[str, Any]] = []
+    for login in logins:
+        if wanted is not None and login.provider not in wanted:
+            continue
+        try:
+            results.append(tick(login.id, mode=mode, database=database))
+        except Exception as exc:  # tick() should never raise; keep other logins running
+            results.append({
+                "ts": _now_iso(),
+                "login": login.id,
+                "device": device_id(),
+                "status": "error",
+                "ok": False,
+                "reason": f"unexpected {type(exc).__name__}: {exc}",
+            })
+    return results
 
 
 def format_tick(result: dict[str, Any]) -> str:

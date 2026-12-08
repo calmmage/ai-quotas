@@ -717,3 +717,69 @@ def test_local_login_ticks_sampler_immediately(monkeypatch, tmp_path):
     })
     assert login_mod.run("claude", "shared") == 0
     assert ticked == ["claude-shared"]
+
+
+def test_sample_command_runs_owned_logins_before_alerts_and_respects_flags(monkeypatch, tmp_path):
+    from ai_quotas import alerts, storage
+
+    db = tmp_path / "hub.sqlite3"
+    storage.append_samples(db, [_row(NOW - timedelta(hours=1), 10, "borrowed")])
+    _login("claude", _claude_creds(timedelta(hours=5)), name="main", account="main@example.com")
+    _login("claude", _claude_creds(timedelta(hours=5)), name="work", account="work@example.com")
+
+    events: list[str] = []
+    monkeypatch.setattr(cli, "sample_now_split", lambda **kw: ([], [], []))
+    monkeypatch.setattr(cli, "_harvest_best_effort", lambda **kw: {"error": "skipped in test"})
+    monkeypatch.setattr(
+        sampler,
+        "snapshot",
+        lambda ts, login: (
+            events.append(f"owned:{login.id}")
+            or [{"ts": ts, "provider": login.provider, "window": "week", "status": "ok",
+                 "used_percent": 25.0, "account": login.account}]
+        ),
+    )
+    monkeypatch.setattr(sampler, "ping", lambda login, ok: events.append(f"hc:{login.id}:{ok}") or "ok")
+    monkeypatch.setattr(
+        alerts,
+        "run_after_sample",
+        lambda **kw: events.append("alerts") or {"alerts": {"new": 0}, "healthchecks": "ok"},
+    )
+
+    assert cli.main(["--database", str(db), "sample"]) == 0
+    assert "owned:claude-main" in events
+    assert "owned:claude-work" in events
+    assert "hc:claude-main:True" in events
+    assert "hc:claude-work:True" in events
+    assert events.index("owned:claude-main") < events.index("alerts")
+    assert events.index("owned:claude-work") < events.index("alerts")
+    owned_rows = [r for r in core.load_samples(db, all_accounts=True) if r.get("source") == "owned"]
+    assert {r.get("login") for r in owned_rows} == {"claude-main", "claude-work"}
+
+    # --no-owned skips owned logins cleanly
+    events.clear()
+    assert cli.main(["--database", str(db), "sample", "--no-owned", "--no-alert"]) == 0
+    assert not [e for e in events if e.startswith("owned:")]
+
+    # --provider filters owned logins by provider
+    events.clear()
+    assert cli.main(["--database", str(db), "sample", "--provider", "codex", "--no-alert"]) == 0
+    assert not [e for e in events if e.startswith("owned:")]
+
+
+def test_sampler_tick_all_isolates_per_login_crash(monkeypatch):
+    _login("claude", _claude_creds(timedelta(hours=5)), name="a", account="a@example.com")
+    _login("claude", _claude_creds(timedelta(hours=5)), name="b", account="b@example.com")
+
+    def fake_tick(login_id, **_kw):
+        if login_id == "claude-a":
+            raise RuntimeError("boom")
+        return {"ts": _ts(NOW), "login": login_id, "status": "ok", "ok": True, "windows": {"week": 10.0}}
+
+    monkeypatch.setattr(sampler, "tick", fake_tick)
+    results = sampler.tick_all()
+    assert len(results) == 2
+    by_login = {r["login"]: r for r in results}
+    assert by_login["claude-a"]["ok"] is False
+    assert "boom" in by_login["claude-a"]["reason"]
+    assert by_login["claude-b"]["ok"] is True
