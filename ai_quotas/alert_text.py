@@ -4,9 +4,10 @@ Petr, 3 Nov 2026: «Put Action, then App (Claude / Grok / Codex etc) then
 account (if multiple connected) FIRST IN THE MESSAGE. DO NOT BATCH, IT'S
 USUALLY ABOUT A SINGLE THING ANYWAYS. SEPRATE FABLE AND OPUS ALERTS ARE STUPID»
 
-First line: ``<action> · <App>[ · <login>]``. One short visible line under
+First line, bold: ``<action> · <App>[ · <login>]``. One short visible line under
 it; every secondary number goes in one ``<blockquote expandable>``
-(write:telegram-formatting).
+(write:telegram-formatting). The plot's caption is that standard HTML; an alert
+sent without its plot is Lev's card (tg_kit) with the fold as a named <details>.
 """
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ APP = {
 # Windows nested inside the app's main window. They are one alert with it.
 WINDOW_NAMES = {
     "week": "week", "month": "month", "week_fable": "Fable week",
-    "week_gemini_pro": "Gemini week", "week_opus": "Claude+GPT week",
+    "week_gemini_pro": "Gemini week",
     "week_gemini_argon": "Argon week", "credit_grant": "prepaid grant",
 }
 REFRESH_ACTION = {
@@ -127,9 +128,26 @@ def _pace_text(pace: Any) -> str:
     return text.split(" ", 1)[1] if not text[0].isalnum() and " " in text else text
 
 
-def format_alert(item: dict[str, Any], *, logins: dict[str, set[str]], tz: tzinfo,
-                 marker: str = "") -> str:
-    """HTML for one burn / spare / expiring-credit alert."""
+def _caption(title: str, visible: str, fold: list[str], marker: str) -> str:
+    """Photo caption (standard HTML): bold title, one line, the unlabelled fold."""
+    second = (f"{marker} " if marker else "") + html.escape(visible)
+    return f"<b>{html.escape(title)}</b>" + ("\n" + second if second.strip() else "") + _fold(fold)
+
+
+def _card(title: str, visible: str, fold: list[str], marker: str, *, icon: str, label: str) -> str:
+    """Lev's card (tg_kit rich HTML) for a text-only alert: the fold is one named <details>."""
+    second = (f"{marker} " if marker else "") + html.escape(visible)
+    out = f"<p><b>{{{icon}}} {html.escape(title)}</b></p>"
+    if second.strip():
+        out += f"<p>{second}</p>"
+    lines = [html.escape(line) for line in fold if line]
+    if lines:
+        out += f"<details><summary>{label}</summary><p>{'<br>'.join(lines)}</p></details>"
+    return out
+
+
+def _alert_parts(item: dict[str, Any], logins: dict[str, set[str]], tz: tzinfo) -> tuple[str, str, list[str]]:
+    """(title, visible line, fold lines) of one burn / spare / expiring-credit alert."""
     provider = str(item.get("provider") or "")
     account = item.get("account")
     window = str(item.get("window") or "week")
@@ -165,14 +183,37 @@ def format_alert(item: dict[str, Any], *, logins: dict[str, set[str]], tz: tzinf
     else:
         action = str(kind or "quota alert").replace("_", " ")
         visible, fold = "", []
-    first = html.escape(head(action, provider, account, logins))
-    second = (f"{marker} " if marker else "") + html.escape(visible)
-    return first + ("\n" + second if second.strip() else "") + _fold(fold)
+    if provider == "claude" and window == "week_fable" and kind == "burn":
+        action = "Fable " + action
+        fold = [part for part in fold if part != other_window]
+    return head(action, provider, account, logins), visible, fold
 
 
-def format_refresh(items: list[dict[str, Any]], *, logins: dict[str, set[str]], tz: tzinfo,
-                   marker: str = "") -> str:
-    """HTML for one app/login refresh; nested windows fold into one line."""
+# Card icon and the name of its fold, per alert kind (write:telegram-formatting: a specific <summary>).
+_CARD = {
+    "burn": ("fire", "pace and refresh"), "spare": ("clock", "refresh date"),
+    "spare_urgent": ("clock", "refresh date"), "reset_soon": ("clock", "refresh date"),
+    "credit_expiring": ("clock", "which reset"),
+}
+
+
+def format_alert(item: dict[str, Any], *, logins: dict[str, set[str]], tz: tzinfo,
+                 marker: str = "") -> str:
+    """Caption HTML for one burn / spare / expiring-credit alert."""
+    return _caption(*_alert_parts(item, logins, tz), marker)
+
+
+def alert_card(item: dict[str, Any], *, logins: dict[str, set[str]], tz: tzinfo, marker: str = "") -> str:
+    """The same alert as Lev's card, for a send without its plot."""
+    icon, label = _CARD.get(str(item.get("kind")), ("warn", "numbers"))
+    if item.get("kind") == "burn" and item.get("severity") == "STOP":
+        icon = "stop"
+    return _card(*_alert_parts(item, logins, tz), marker, icon=icon, label=label)
+
+
+def _refresh_parts(items: list[dict[str, Any]], logins: dict[str, set[str]],
+                   tz: tzinfo) -> tuple[str, str, list[str]]:
+    """(title, visible line, fold lines) of one app/login refresh; nested windows fold into one line."""
     items = sorted(items, key=lambda it: (it.get("window") != "week", str(it.get("window"))))
     main = items[0]
     provider = str(main.get("provider") or "")
@@ -193,9 +234,19 @@ def format_refresh(items: list[dict[str, Any]], *, logins: dict[str, set[str]], 
         f"next refresh {when(main.get('resets_at'), tz)}" if main.get("resets_at") else "",
         f"seen {when(main.get('observed_at'), tz)}" if main.get("observed_at") else "",
     ]
-    first = html.escape(head(REFRESH_ACTION[kind], provider, main.get("account"), logins))
-    second = (f"{marker} " if marker else "") + html.escape(visible)
-    return first + ("\n" + second if second.strip() else "") + _fold(fold)
+    return head(REFRESH_ACTION[kind], provider, main.get("account"), logins), visible, fold
+
+
+def format_refresh(items: list[dict[str, Any]], *, logins: dict[str, set[str]], tz: tzinfo,
+                   marker: str = "") -> str:
+    """Caption HTML for one app/login refresh."""
+    return _caption(*_refresh_parts(items, logins, tz), marker)
+
+
+def refresh_card(items: list[dict[str, Any]], *, logins: dict[str, set[str]], tz: tzinfo,
+                 marker: str = "") -> str:
+    """The same refresh as Lev's card, for a send without its plot."""
+    return _card(*_refresh_parts(items, logins, tz), marker, icon="retry", label="windows and next refresh")
 
 
 def plain(text: str) -> str:

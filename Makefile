@@ -1,7 +1,7 @@
 # ai-quotas — sample / table / plots / automation
 # Keep core stdlib-only; plot stack is optional: `make install-plot`
 
-.PHONY: help install install-plot install-all test sample table plot dash money setup \
+.PHONY: help install install-tui install-plot install-all test sample table plot dash money setup \
 	start stop restart deploy status \
 	install-automation uninstall-automation dry-run-automation doctor clean-plots \
 	agentic-step-check agentic-step-spend wizard alert grok-fix \
@@ -24,6 +24,7 @@ help:
 	@echo "  make deploy           # regen plots + rsync to cloud nginx (not git)"
 	@echo "  make status           # loaded? pid? url?"
 	@echo "  make install          # uv sync --extra dev"
+	@echo "  make install-tui      # uv sync --extra tui"
 	@echo "  make install-plot     # uv sync --extra plot"
 	@echo "  make install-all      # uv sync --extra all"
 	@echo "  make test             # pytest"
@@ -33,6 +34,7 @@ help:
 	@echo "  make dash             # foreground serve 127.0.0.1 (not the LaunchAgent)"
 	@echo "  make money            # plot + money report"
 	@echo "  make setup            # uv sync --extra all + doctor"
+	@echo "  ai-quotas tui         # interactive TUI (also bare ai-quotas / --help on TTY)"
 	@echo "  make install-automation  # once: sample @30m + dash KeepAlive + weekly agentic_step"
 	@echo "  make dry-run-automation  # print resolved program paths (no install)"
 	@echo "  make wizard           # agent install: read AGENTS.md, then make setup"
@@ -50,6 +52,9 @@ help:
 
 install:
 	$(UV) sync --extra dev
+
+install-tui:
+	$(UV) sync --extra tui
 
 install-plot:
 	$(UV) sync --extra plot

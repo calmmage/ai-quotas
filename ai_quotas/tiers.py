@@ -6,8 +6,9 @@ Cheap context: Muse, Gemini Flash, Gemini Pro.
 Grok sits in the middle.
 
 Harness ids that share a provider (gemini-flash, gemini-argon, claude-opus,
-claude-fable) judge only the windows listed here. A green 5h window still
-cannot hide a STOP week: 5h windows are dropped before this allow-list.
+claude-fable) judge the week/month windows listed here plus active matching 5h
+windows. A green 5h window still cannot hide a STOP week, while an active STOP
+or WARN 5h window prevents auto-picking into a 5h lockout.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from typing import Any
 # harness → (provider, windows or None). None = every non-5h window.
 HARNESS_SPEC: dict[str, tuple[str, tuple[str, ...] | None]] = {
     "grok": ("grok", None),
-    "claude": ("claude", None),
+    "claude": ("claude", ("week",)),
     "codex": ("codex", None),
     "muse": ("muse", None),
     "agy": ("agy", None),
@@ -25,7 +26,7 @@ HARNESS_SPEC: dict[str, tuple[str, tuple[str, ...] | None]] = {
     "gemini-argon": ("agy", ("week_gemini_argon",)),
     "gemini-pro": ("agy", ("week_gemini_pro",)),
     "claude-opus": ("claude", ("week",)),
-    "claude-fable": ("claude", ("week_fable",)),
+    "claude-fable": ("claude", ("week", "week_fable")),
 }
 
 # role build = may build; plan = Fable only; context = cheap gathering; either = middle.

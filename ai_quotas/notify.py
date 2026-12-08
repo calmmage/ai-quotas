@@ -1,4 +1,4 @@
-"""Telegram + Healthchecks delivery. Stdlib only. Fail-open: never raise into callers."""
+"""Telegram + Healthchecks delivery. Stdlib only (tg_kit optional). Fail-open: never raise into callers."""
 
 from __future__ import annotations
 
@@ -102,11 +102,25 @@ def resolve_telegram() -> tuple[str, str]:
     return token, chat
 
 
-def send_telegram(text: str, *, token: str | None = None, chat: str | None = None,
-                  parse_mode: str | None = None) -> str:
-    """Send a plain-text Telegram message. Returns 'sent' | 'skip' | 'error:…'."""
+def _target(token: str | None, chat: str | None) -> tuple[str, str, dict[str, str]]:
+    """(token, chat, extra form fields). No explicit route → the quiet «AI quotas» feed when set up
+    (a silent comment under this week's channel post, ``feed_route``), else Calmmage bot as before."""
+    if token is None and chat is None:
+        from ai_quotas.feed_route import route
+
+        found = route()
+        if found is not None:
+            extra = found.form_fields()
+            return found.token, extra.pop("chat_id"), extra
     tok = token if token is not None else resolve_telegram()[0]
     cid = chat if chat is not None else resolve_telegram()[1]
+    return tok, cid, {}
+
+
+def send_telegram(text: str, *, token: str | None = None, chat: str | None = None,
+                  parse_mode: str | None = "HTML", exclude_html: bool = False) -> str:
+    """Send a plain-text Telegram message. Returns 'sent' | 'skip' | 'error:…'."""
+    tok, cid, extra = _target(token, chat)
     if not tok or not cid:
         return "skip"
     if len(text) > 4000:
@@ -115,8 +129,9 @@ def send_telegram(text: str, *, token: str | None = None, chat: str | None = Non
             "chat_id": cid,
             "text": text,
             "disable_web_page_preview": "true",
+            **extra,
         }
-    if parse_mode:
+    if parse_mode and not exclude_html:
         fields["parse_mode"] = parse_mode
     body = urllib.parse.urlencode(fields).encode()
     req = urllib.request.Request(
@@ -135,6 +150,27 @@ def send_telegram(text: str, *, token: str | None = None, chat: str | None = Non
     except json.JSONDecodeError:
         return "error:bad-json"
     return "sent" if ok else "error:not-ok"
+
+
+def send_card(card: str, *, fallback: str = "", token: str | None = None, chat: str | None = None) -> str:
+    """Lev's card through tg_kit: rich → standard HTML → plain. 'sent' | 'skip' | 'error:…'.
+
+    tg_kit is the shared stdlib-only kit (~/calm/framework/tools/tg-kit, a .pth line per
+    interpreter). Without it the standard-HTML ``fallback`` goes out as before.
+    """
+    tok, cid, extra = _target(token, chat)
+    if not tok or not cid:
+        return "skip"
+    try:
+        import tg_kit
+
+        chat_id = int(cid)
+    except (ImportError, ValueError):
+        return send_telegram(fallback, token=tok, chat=cid) if fallback else "error:no-tg-kit"
+    reply = json.loads(extra["reply_parameters"])["message_id"] if extra else None
+    res = tg_kit.deliver(tg_kit.http_api(tok, timeout=30), chat_id, card, auto_icons=False,
+                         reply_to=reply, silent=bool(extra))
+    return "sent" if res.get("ok") else f"error:{res.get('description') or 'not-ok'}"
 
 
 CAPTION_LIMIT = 1024  # Telegram counts the caption after its tags are parsed
@@ -177,30 +213,28 @@ def _post(token: str, method: str, body: bytes, content_type: str) -> str:
     return "sent" if ok else "error:not-ok"
 
 
-def send_telegram_photo(photo: bytes, *, caption: str = "", parse_mode: str | None = None,
-                        token: str | None = None, chat: str | None = None) -> str:
+def send_telegram_photo(photo: bytes, *, caption: str = "", parse_mode: str | None = "HTML",
+                        token: str | None = None, chat: str | None = None, exclude_html: bool = False) -> str:
     """One PNG with the message as its caption. 'sent' | 'skip' | 'error:…'."""
-    tok = token if token is not None else resolve_telegram()[0]
-    cid = chat if chat is not None else resolve_telegram()[1]
+    tok, cid, extra = _target(token, chat)
     if not tok or not cid:
         return "skip"
-    fields = {"chat_id": cid, "caption": caption}
-    if parse_mode:
+    fields = {"chat_id": cid, "caption": caption, **extra}
+    if parse_mode and not exclude_html:
         fields["parse_mode"] = parse_mode
     body, content_type = _multipart(fields, [("photo", "quota.png", photo)])
     return _post(tok, "sendPhoto", body, content_type)
 
 
-def send_telegram_album(photos: list[bytes], *, caption: str = "", parse_mode: str | None = None,
-                        token: str | None = None, chat: str | None = None) -> str:
+def send_telegram_album(photos: list[bytes], *, caption: str = "", parse_mode: str | None = "HTML",
+                        token: str | None = None, chat: str | None = None, exclude_html: bool = False) -> str:
     """Up to 10 PNGs as one album; the caption sits on the first photo."""
     photos = photos[:10]
     if len(photos) == 1:
-        return send_telegram_photo(photos[0], caption=caption, parse_mode=parse_mode, token=token, chat=chat)
+        return send_telegram_photo(photos[0], caption=caption, parse_mode=parse_mode, token=token, chat=chat, exclude_html=exclude_html)
     if not photos:
-        return send_telegram(caption, parse_mode=parse_mode, token=token, chat=chat)
-    tok = token if token is not None else resolve_telegram()[0]
-    cid = chat if chat is not None else resolve_telegram()[1]
+        return send_telegram(caption, parse_mode=parse_mode, token=token, chat=chat, exclude_html=exclude_html)
+    tok, cid, extra = _target(token, chat)
     if not tok or not cid:
         return "skip"
     media = []
@@ -208,11 +242,11 @@ def send_telegram_album(photos: list[bytes], *, caption: str = "", parse_mode: s
         entry: dict[str, Any] = {"type": "photo", "media": f"attach://p{index}"}
         if index == 0 and caption:
             entry["caption"] = caption
-            if parse_mode:
+            if parse_mode and not exclude_html:
                 entry["parse_mode"] = parse_mode
         media.append(entry)
     body, content_type = _multipart(
-        {"chat_id": cid, "media": json.dumps(media, ensure_ascii=False)},
+        {"chat_id": cid, "media": json.dumps(media, ensure_ascii=False), **extra},
         [(f"p{index}", f"quota-{index}.png", data) for index, data in enumerate(photos)],
     )
     return _post(tok, "sendMediaGroup", body, content_type)

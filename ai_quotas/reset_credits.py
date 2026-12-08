@@ -1,6 +1,6 @@
 """Vendor *rate-limit reset credits* — the "you may reset your weekly limit
 once" tokens Codex and Grok grant. Claude's usage API does not list them;
-the adapter re-emits a known client-banner grant until it expires.
+verified web listings track account-specific weekly and model-only grants.
 
 Separate grain from quota samples (docs/CONTRACT.md → "Reset credits"):
 
@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 KIND = "reset_credit"
+WEB_SOURCE = "claude-web-usage"
 
 # How long a credit may vanish from the vendor listing before we call it
 # consumed (one missed tick is noise, not a redemption).
@@ -254,6 +255,20 @@ def retire_redeemed(
     return out
 
 
+def _inventory_sources(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """After a login's first web check, OAuth usage ticks say nothing about its inventory."""
+    first: dict[str | None, datetime] = {}
+    for row in rows:
+        if row.get("source") == WEB_SOURCE and (ts := parse_ts(row.get("ts"))) is not None:
+            account = _account(row)
+            first[account] = min(ts, first.get(account, ts))
+    if not first:
+        return rows
+    return [row for row in rows if row.get("provider") != "claude" or row.get("source") == WEB_SOURCE
+            or (cutoff := first.get(_account(row))) is None
+            or ((ts := parse_ts(row.get("ts"))) is not None and ts < cutoff)]
+
+
 def credit_states(
     rows: list[dict[str, Any]], *, now: datetime | None = None
 ) -> list[dict[str, Any]]:
@@ -272,7 +287,7 @@ def credit_states(
     """
     now_dt = _now(now)
     answers: dict[str, list[tuple[datetime, dict[str, Any]]]] = {}
-    for row in rows:
+    for row in _inventory_sources(rows):
         if not is_reset_credit_row(row):
             continue
         if row.get("status") not in {"available", "none"}:
@@ -311,6 +326,7 @@ def credit_states(
                         "account": acct,
                         "first_seen": ts,
                         "last_seen": ts,
+                        "source": row.get("source"),
                     },
                 )
                 meta["last_seen"] = ts
@@ -338,7 +354,7 @@ def credit_states(
             # answer. One empty probe is noise until it has lasted DISAPPEAR_GRACE.
             if gone_at is not None and exp is not None and gone_at >= exp:
                 status, ended_at = "expired", exp
-            elif gone_at is not None and now_dt - gone_at >= DISAPPEAR_GRACE:
+            elif gone_at is not None and (meta["source"] == WEB_SOURCE or now_dt - gone_at >= DISAPPEAR_GRACE):
                 status, ended_at = "consumed", gone_at
             elif gone_at is None and exp is not None and now_dt >= exp:
                 status, ended_at = "expired", exp
@@ -359,7 +375,7 @@ def latest_probe(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Newest reset-credit row per provider (any status) — the 'what did the
     vendor say last time' view for the CLI / API."""
     best: dict[str, tuple[datetime, dict[str, Any]]] = {}
-    for row in rows:
+    for row in _inventory_sources(rows):
         if not is_reset_credit_row(row):
             continue
         ts = parse_ts(row.get("ts"))
@@ -429,7 +445,14 @@ def summarize(
             block["consumed"] += 1
         elif st["status"] == "expired":
             block["expired"] += 1
-    for block in out.values():
+    for provider, block in out.items():
+        probe = probes.get(provider, {})
+        if probe.get("source") == WEB_SOURCE and probe.get("status") != "error":
+            checked = parse_ts(probe["ts"])
+            if checked is not None and now_dt - checked > CREDIT_FRESHNESS:
+                block["status"] = "stale"
+            elif not block["available"]:
+                block["status"] = "none"
         block["credits"].sort(key=lambda c: c.get("expires_at") or "")
         # Latest probe said "none", but the credits were listed inside the
         # grace window. Keep them available so one empty answer does not

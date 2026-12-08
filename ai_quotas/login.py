@@ -257,5 +257,13 @@ def run(
             return 1
         print(f"moved to {where} (local copy removed)")
         return 0
+    if root is None:
+        from ai_quotas import sampler
+
+        result = sampler.tick(login.id)
+        print(sampler.format_tick(result), flush=True)
+        if not result.get("ok"):
+            print(f"next: ai-quotas sampler --login {login.id} --once")
+        return 0
     print(f"next: ai-quotas sampler --login {login.id} --once")
     return 0

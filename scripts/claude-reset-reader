@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Read Claude reset grants from a dedicated tab in a named, signed-in Chrome profile."""
+import argparse
+import contextlib
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from uuid import UUID, uuid4
+
+AX = Path(__file__).with_name("claude-reset-reader-ax.swift")
+CHROME_APP_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+# Apple Events operate on our tab ID, even if another window is frontmost.
+TAB = r"""
+function run([op, marker, tabId, destination, chromePid]) {
+    const chrome = chromePid ? Application(Number(chromePid)) : Application("Google Chrome");
+    if (!chrome.running()) throw Error("Open the configured Chrome profile first.");
+    if (op === "windows") {
+        // Prefer non-minimized normal windows without iterating every tab URL (which is slow on large sessions).
+        return JSON.stringify(chrome.windows().filter(w => w.mode() === "normal").map(w => ({
+            id: String(w.id()), title: w.activeTab.title(), minimized: w.minimized(),
+            claude: String(w.activeTab.url() || "").startsWith("https://claude.ai/")
+        })).sort((a,b) => Number(a.minimized) - Number(b.minimized) || Number(b.claude) - Number(a.claude)));
+    }
+    if (op === "open") {
+        const win = chrome.windows().find(w => String(w.id()) === String(tabId));
+        if (!win) throw Error("Configured Chrome window was closed.");
+        const tab = chrome.Tab({url: destination});
+        win.tabs.push(tab);
+        return String(tab.id());
+    }
+    for (const win of chrome.windows()) {
+        const tabs = win.tabs();
+        const index = tabId ? tabs.findIndex(t => String(t.id()) === String(tabId)) :
+            tabs.findIndex(t => String(t.url() || "").endsWith("#" + marker));
+        if (index >= 0) {
+            const tab = tabs[index];
+            const url = String(tab.url() || "");
+            // Login redirects may strip the fragment. Only close our tracked tab
+            // on a known Claude sign-in/verification URL; leave user navigation alone.
+            const login = /^https:\/\/claude\.ai\/(login|auth|sso|onboarding)(?:[/?#]|$)/.test(url);
+            const usage = "https://claude.ai/new?quota_check=" + marker + "#settings/usage";
+            const redirected = url === "https://claude.ai/new#settings/usage";
+            if (!url.endsWith("#" + marker) && url !== usage &&
+                !(tabId && (redirected || (op === "close" && login)))) return "";
+            if (op === "navigate") tab.url = destination;
+            if (op === "close") tab.close();
+            return "ok";
+        }
+    }
+    return "";
+}
+"""
+
+
+def real_chrome_pid():
+    """Find Petr's main Google Chrome PID (excluding --user-data-dir sidecars)."""
+    try:
+        proc = subprocess.run(
+            ["/bin/ps", "-ax", "-o", "pid=,command="],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for raw in proc.stdout.splitlines():
+        line = raw.strip()
+        if CHROME_APP_BIN in line and "--type=" not in line and "--user-data-dir=" not in line:
+            tok = line.split(None, 1)[0]
+            if tok.isdigit():
+                return tok
+    return ""
+
+
+def chrome_tab(op, marker, tab_id="", url="", chrome_pid=""):
+    pid = chrome_pid or real_chrome_pid()
+    try:
+        result = subprocess.run(
+            ["/usr/bin/osascript", "-l", "JavaScript", "-", op, marker, tab_id, url, pid],
+            input=TAB, text=True, capture_output=True, check=True, timeout=35,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"Chrome Apple Events timed out during {op}. Check the macOS Automation prompt for Google Chrome.") from None
+    except subprocess.CalledProcessError as exc:
+        if "-1743" in exc.stderr or "Not authorized" in exc.stderr:
+            raise ValueError("macOS denied Automation access to Google Chrome. Allow the launcher in Privacy & Security → Automation.") from None
+        raise ValueError(f"Chrome Apple Events failed during {op}. Check the configured Chrome profile.") from None
+    return result.stdout.strip()
+
+
+def organization(account):
+    # Public account metadata. OAuth/session credentials are never copied out of Chrome.
+    homes = [Path.home() / ".claude.json", *Path.home().glob(".claude-profiles/*/.claude.json")]
+    ids = set()
+    for path in homes:
+        try:
+            info = json.loads(path.read_text()).get("oauthAccount") or {}
+            if info.get("emailAddress", "").casefold() == account:
+                ids.add(str(UUID(info["organizationUuid"])))
+        except (OSError, KeyError, ValueError, TypeError):
+            continue
+    if len(ids) != 1:
+        raise ValueError("Expected one organization in the Claude CLI profile metadata for this account.")
+    return ids.pop()
+
+
+def read_page(url, mode, tab_id="", chrome_pid=""):
+    env = dict(os.environ)
+    pid = chrome_pid or real_chrome_pid()
+    if pid:
+        env["CLAUDE_RESET_CHROME_PID"] = pid
+    try:
+        result = subprocess.run(
+            ["/usr/bin/swift", str(AX), url, mode, tab_id],
+            env=env, capture_output=True, text=True, timeout=45,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"Chrome Accessibility timed out while reading {mode}. Check Accessibility permission and sign-in.") from None
+    if result.returncode:
+        message = result.stderr.strip().splitlines()
+        raise ValueError(message[-1][:250] if message else "Chrome accessibility reader failed.")
+    return json.loads(result.stdout)
+
+
+def _parse_grants(grants):
+    counts = Counter()
+    ids = set()
+    for item in grants:
+        grant_id = item.get("id")
+        if not isinstance(grant_id, str) or not grant_id or grant_id in ids:
+            raise ValueError("Invalid or duplicate Claude grant.")
+        ids.add(grant_id)
+        left = item.get("resets_left")
+        if type(left) is not int or left < 0:
+            raise ValueError("Unknown Claude grant balance.")
+        if left == 0:
+            continue
+        if item.get("paused") is not False or item.get("usable_now") is not True:
+            raise ValueError(f"Claude has {left} remaining on a grant currently unavailable to redeem. Check Claude Usage.")
+        clears = item.get("clears")
+        if item.get("type") == "weekly" and isinstance(clears, list) and "seven_day" in clears:
+            title, scope = "Weekly reset", "week"
+        elif clears == ["seven_day_overage_included"] and "fable" in str(item.get("label", "")).casefold():
+            title, scope = "Fable reset", "week_fable"
+        else:
+            raise ValueError("Claude reported an unrecognized reset scope.")
+        expires = datetime.fromisoformat(item["ends_at"].replace("Z", "+00:00"))
+        if expires.utcoffset() is None:
+            raise ValueError("Claude reported a deadline without a time zone.")
+        counts[title, scope, expires.isoformat()] += left
+    return counts
+
+
+def inventory(account, profile, profile_name=None):
+    if not re.fullmatch(r"Default|Profile [1-9][0-9]*", profile):
+        raise ValueError("Use a Chrome profile directory such as Default or Profile 4.")
+    org = organization(account)
+    marker = "ai-quotas-" + str(uuid4())
+    usage = f"https://claude.ai/new?quota_check={marker}#settings/usage"
+    api = f"https://claude.ai/api/organizations/{org}/usage?cedar_ember=1&skip_spend=1&quota_check={marker}#{marker}"
+    tab = ""
+    seed = "chrome://version/#" + marker
+    # Verify Accessibility before touching Chrome, even without display-name hints.
+    profile_windows = read_page(seed, "windows")
+    candidates = json.loads(chrome_tab("windows", marker))
+    if profile_name:
+        titles = profile_windows.get(profile_name, [])
+        candidates = [w for w in candidates if any(
+            title == w["title"] or title.startswith(w["title"] + " - Part of group ")
+            for title in titles)]
+    if not candidates:
+        raise ValueError(f"Open a Chrome window for {profile_name or profile} and try Check Now.")
+    try:
+        tab = chrome_tab("open", marker, candidates[0]["id"], seed)
+        if read_page(seed, "profile").get("directory") != profile:
+            raise ValueError(f"The selected window does not belong to {profile}. Check its configured profile name.")
+        if chrome_tab("navigate", marker, tab, usage) != "ok":
+            raise ValueError("The dedicated Chrome tab could not open Claude Usage.")
+        ui = read_page(usage, "usage", tab)
+        if ui["account"] != account:
+            raise ValueError(f"Wrong Claude account in Chrome {profile}. Expected {account}.")
+        if chrome_tab("navigate", marker, tab, api) != "ok":
+            raise ValueError("The reset check tab was closed or navigated away.")
+        listing = read_page(api, "grants")
+        if not isinstance(listing["eligible"], bool):
+            raise ValueError("Claude returned a partial reset inventory (eligibility missing).")
+        counts = _parse_grants(listing["grants"])
+        total = sum(counts.values())
+        if total and not ui["section"]:
+            raise ValueError("The Claude Limit resets section did not finish loading.")
+        if total and not listing["eligible"]:
+            raise ValueError("Claude displays remaining grants but marks the organization ineligible.")
+        if ui["total"] != total and not (total == 0 and ui["total"] is None and not ui["section"]):
+            raise ValueError("The Claude page and the organization grant counts differ. Retry the check.")
+        groups = [dict(title=title, scope=scope, expires_at=expires, count=count)
+                  for (title, scope, expires), count in sorted(counts.items())]
+        return dict(account=account, groups=groups, total=total)
+    finally:
+        # Close only our marked tab. Chrome closes its window if the tab is still alone.
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            chrome_tab("close", marker, tab)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("account")
+    parser.add_argument("profile")
+    parser.add_argument("--profile-name")
+    args = parser.parse_args()
+    try:
+        result = inventory(args.account.casefold(), args.profile, args.profile_name)
+    except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            message = "The dedicated Chrome tab timed out. Check sign-in and macOS Automation permissions."
+        elif isinstance(exc, subprocess.CalledProcessError):
+            message = "Could not control the dedicated Chrome tab. Check macOS Automation permissions."
+        else:
+            message = str(exc)
+        sys.exit(message)
+    print(json.dumps(result))

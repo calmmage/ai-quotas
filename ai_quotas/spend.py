@@ -23,16 +23,21 @@ from typing import Any, Iterable
 
 from ai_quotas.core import parse_ts
 from ai_quotas.paths import spend_cursor_path, spend_path
+from ai_quotas.spend_profiles import SpendSource, discover_sources, parse_agy_transcript
 from ai_quotas.storage import (
     append_spend,
+    is_database,
     load_harvest_cursor,
-    load_spend_keys,
     load_spend as load_stored_spend,
+    load_spend_keys,
     save_harvest_cursor,
 )
+from ai_quotas.token_pricing import score_turn
 
 # Headless docs: total_cost_usd_ticks / 1e10 = USD.
 GROK_TICKS_PER_USD = 10_000_000_000.0
+HARVEST_PARSER_VERSION = "2"
+REHARVEST_WINDOW_DAYS = 45
 
 GROK_SESSIONS = Path.home() / ".grok" / "sessions"
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
@@ -118,14 +123,24 @@ def _row(
     cost_usd: float | None,
     model: str | None = None,
     source: str,
+    uncached_input_tokens: int | None = None,
+    cache_write_tokens: int | None = None,
+    api_equiv_usd: float | None = None,
+    flagship_equiv_tokens: int | None = None,
+    account: str | None = None,
+    node: str = "local",
 ) -> dict[str, Any]:
     return {
         "kind": "turn",
         "provider": provider,
+        "account": account,
+        "node": node,
         "session_id": session_id,
         "turn_id": turn_id,
         "ts": ts,
         "input_tokens": input_tokens,
+        "uncached_input_tokens": uncached_input_tokens,
+        "cache_write_tokens": cache_write_tokens,
         "cached_tokens": cached_tokens,
         "output_tokens": output_tokens,
         "reasoning_tokens": reasoning_tokens,
@@ -133,6 +148,8 @@ def _row(
         "model_calls": model_calls,
         "api_ms": api_ms,
         "cost_usd": cost_usd,
+        "api_equiv_usd": api_equiv_usd,
+        "flagship_equiv_tokens": flagship_equiv_tokens,
         "model": model,
         "source": source,
     }
@@ -164,7 +181,7 @@ def _file_sig(path: Path) -> dict[str, int]:
     return {"mtime_ns": int(st.st_mtime_ns), "size": int(st.st_size)}
 
 
-def _unchanged(cursor: dict[str, Any], path: Path) -> bool:
+def _unchanged(cursor: dict[str, Any], path: Path, *, reharvest_cutoff: float | None = None) -> bool:
     prev = (cursor.get("files") or {}).get(str(path))
     if not isinstance(prev, dict):
         return False
@@ -172,7 +189,11 @@ def _unchanged(cursor: dict[str, Any], path: Path) -> bool:
         sig = _file_sig(path)
     except OSError:
         return False
-    return prev.get("mtime_ns") == sig["mtime_ns"] and prev.get("size") == sig["size"]
+    if prev.get("mtime_ns") != sig["mtime_ns"] or prev.get("size") != sig["size"]:
+        return False
+    if reharvest_cutoff is not None and (sig["mtime_ns"] / 1e9) >= reharvest_cutoff:
+        return prev.get("pv") == HARVEST_PARSER_VERSION
+    return True
 
 
 def _mark(cursor: dict[str, Any], path: Path, n_new: int) -> None:
@@ -181,14 +202,19 @@ def _mark(cursor: dict[str, Any], path: Path, n_new: int) -> None:
         sig = _file_sig(path)
     except OSError:
         return
-    files[str(path)] = {**sig, "n_new": n_new}
+    files[str(path)] = {**sig, "n_new": n_new, "pv": HARVEST_PARSER_VERSION}
+    dirty = cursor.get("_dirty_paths")
+    if isinstance(dirty, set):
+        dirty.add(str(path))
 
 
 def _append_rows(path: Path, rows: Iterable[dict[str, Any]]) -> int:
     return append_spend(path, rows)
 
 
-def parse_grok_updates(path: Path, session_id: str) -> list[dict[str, Any]]:
+def parse_grok_updates(
+    path: Path, session_id: str, *, account: str | None = None, node: str = "local"
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     try:
         fh = path.open("r", encoding="utf-8", errors="replace")
@@ -208,10 +234,7 @@ def parse_grok_updates(path: Path, session_id: str) -> list[dict[str, Any]]:
             usage = upd.get("usage")
             if not isinstance(usage, dict):
                 continue
-            sid = (
-                (obj.get("params") or {}).get("sessionId")
-                or session_id
-            )
+            sid = (obj.get("params") or {}).get("sessionId") or session_id
             prompt_id = upd.get("prompt_id") or upd.get("promptId")
             turn_id = str(prompt_id or obj.get("timestamp") or "")
             if not turn_id:
@@ -219,23 +242,41 @@ def parse_grok_updates(path: Path, session_id: str) -> list[dict[str, Any]]:
             ticks = _int(usage.get("costUsdTicks"))
             cost = (ticks / GROK_TICKS_PER_USD) if ticks is not None else None
             models = usage.get("modelUsage")
-            model = None
-            if isinstance(models, dict) and models:
-                model = next(iter(models))
+            model = next(iter(models)) if isinstance(models, dict) and models else None
+            raw_in = _int(usage.get("inputTokens"))
+            cached = _int(usage.get("cachedReadTokens"))
+            cw = _int(usage.get("cacheCreationTokens")) or 0
+            out_tok = _int(usage.get("outputTokens"))
+            uncached = max(0, (raw_in or 0) - (cached or 0))
+            val = score_turn(
+                "grok",
+                model,
+                uncached_in=uncached,
+                cache_write_5m=cw,
+                cached_in=cached or 0,
+                output=out_tok or 0,
+                native_cost_usd=cost,
+            )
             rows.append(
                 _row(
                     provider="grok",
+                    account=account,
+                    node=node,
                     session_id=str(sid),
                     turn_id=turn_id,
                     ts=_iso(obj.get("timestamp")),
-                    input_tokens=_int(usage.get("inputTokens")),
-                    cached_tokens=_int(usage.get("cachedReadTokens")),
-                    output_tokens=_int(usage.get("outputTokens")),
+                    input_tokens=raw_in,
+                    uncached_input_tokens=uncached,
+                    cache_write_tokens=cw,
+                    cached_tokens=cached,
+                    output_tokens=out_tok,
                     reasoning_tokens=_int(usage.get("reasoningTokens")),
                     total_tokens=_int(usage.get("totalTokens")),
                     model_calls=_int(usage.get("modelCalls")),
                     api_ms=_int(usage.get("apiDurationMs")),
                     cost_usd=cost,
+                    api_equiv_usd=val.api_equiv_usd,
+                    flagship_equiv_tokens=val.flagship_equiv_tokens,
                     model=model,
                     source="grok/updates.jsonl#turn_completed",
                 )
@@ -243,7 +284,21 @@ def parse_grok_updates(path: Path, session_id: str) -> list[dict[str, Any]]:
     return rows
 
 
-def parse_claude_transcript(path: Path, session_id: str) -> list[dict[str, Any]]:
+def _claude_cache_writes(usage: dict[str, Any]) -> tuple[int, int]:
+    """Return ``(cache_write_5m, cache_write_1h)`` from Claude usage payload."""
+    total_cw = _int(usage.get("cache_creation_input_tokens")) or 0
+    sub = usage.get("cache_creation")
+    if isinstance(sub, dict):
+        cw_5m = _int(sub.get("ephemeral_5m_input_tokens")) or 0
+        cw_1h = _int(sub.get("ephemeral_1h_input_tokens")) or 0
+        rem = max(0, total_cw - cw_5m - cw_1h)
+        return cw_5m + rem, cw_1h
+    return total_cw, 0
+
+
+def parse_claude_transcript(
+    path: Path, session_id: str, *, account: str | None = None, node: str = "local"
+) -> list[dict[str, Any]]:
     """Last usage blob per message.id (same id repeats on thinking/text/tool)."""
     by_id: dict[str, dict[str, Any]] = {}
     try:
@@ -267,33 +322,49 @@ def parse_claude_transcript(path: Path, session_id: str) -> list[dict[str, Any]]
             mid = msg.get("id")
             if not mid:
                 continue
+            inp = _int(usage.get("input_tokens")) or 0
+            cached = _int(
+                usage.get("cache_read_input_tokens") or usage.get("cache_read_tokens")
+            ) or 0
+            cw_5m, cw_1h = _claude_cache_writes(usage)
+            cw_total = cw_5m + cw_1h
+            out_tok = _int(usage.get("output_tokens")) or 0
+            model = msg.get("model") if isinstance(msg.get("model"), str) else None
+            cost = _float(usage.get("costUSD") or usage.get("cost_usd"))
+            if cost == 0:
+                cost = None
+            val = score_turn(
+                "claude",
+                model,
+                uncached_in=inp,
+                cache_write_5m=cw_5m,
+                cache_write_1h=cw_1h,
+                cached_in=cached,
+                output=out_tok,
+                native_cost_usd=cost,
+            )
             by_id[str(mid)] = _row(
                 provider="claude",
+                account=account,
+                node=node,
                 session_id=session_id,
                 turn_id=str(mid),
                 ts=_iso(obj.get("timestamp") or obj.get("isoTimestamp")),
-                input_tokens=_int(usage.get("input_tokens")),
-                cached_tokens=_int(
-                    usage.get("cache_read_input_tokens")
-                    or usage.get("cache_read_tokens")
-                ),
-                output_tokens=_int(usage.get("output_tokens")),
+                input_tokens=inp,
+                uncached_input_tokens=inp,
+                cache_write_tokens=cw_total,
+                cached_tokens=cached,
+                output_tokens=out_tok,
                 reasoning_tokens=None,
-                total_tokens=None,
+                total_tokens=inp + cw_total + cached + out_tok,
                 model_calls=1,
                 api_ms=None,
-                cost_usd=_float(usage.get("costUSD") or usage.get("cost_usd")),
-                model=msg.get("model") if isinstance(msg.get("model"), str) else None,
+                cost_usd=cost,
+                api_equiv_usd=val.api_equiv_usd,
+                flagship_equiv_tokens=val.flagship_equiv_tokens,
+                model=model,
                 source="claude/projects.jsonl#message.usage",
             )
-    for row in by_id.values():
-        inp = row.get("input_tokens") or 0
-        cached = row.get("cached_tokens") or 0
-        out = row.get("output_tokens") or 0
-        row["total_tokens"] = inp + cached + out
-        # Subscription plans often report costUSD=0 — treat as unknown, not free.
-        if row.get("cost_usd") == 0:
-            row["cost_usd"] = None
     return list(by_id.values())
 
 
@@ -302,21 +373,30 @@ def _codex_session_id(path: Path) -> str:
     return m.group(1) if m else path.stem
 
 
-def parse_codex_rollout(path: Path, session_id: str) -> list[dict[str, Any]]:
+def parse_codex_rollout(
+    path: Path, session_id: str, *, account: str | None = None, node: str = "local"
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    current_model: str | None = None
     try:
         fh = path.open("r", encoding="utf-8", errors="replace")
     except OSError:
         return rows
     with fh:
         for i, line in enumerate(fh):
-            if "token_count" not in line:
+            if "token_count" not in line and "turn_context" not in line and "session_meta" not in line:
                 continue
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            top_type = obj.get("type")
             payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+            if top_type in ("turn_context", "session_meta") or payload.get("type") in ("turn_context", "session_meta"):
+                mdl = payload.get("model")
+                if isinstance(mdl, str) and mdl.strip():
+                    current_model = mdl.strip()
+                continue
             if payload.get("type") != "token_count":
                 continue
             info = payload.get("info") or {}
@@ -325,21 +405,40 @@ def parse_codex_rollout(path: Path, session_id: str) -> list[dict[str, Any]]:
                 continue
             ts = obj.get("timestamp")
             turn_id = f"{ts or i}"
+            raw_in = _int(last.get("input_tokens"))
+            cached = _int(last.get("cached_input_tokens"))
+            cw = _int(last.get("cache_write_input_tokens")) or 0
+            out_tok = _int(last.get("output_tokens"))
+            uncached = max(0, (raw_in or 0) - (cached or 0))
+            val = score_turn(
+                "codex",
+                current_model,
+                uncached_in=uncached,
+                cache_write_5m=cw,
+                cached_in=cached or 0,
+                output=out_tok or 0,
+            )
             rows.append(
                 _row(
                     provider="codex",
+                    account=account,
+                    node=node,
                     session_id=session_id,
                     turn_id=turn_id,
                     ts=_iso(ts),
-                    input_tokens=_int(last.get("input_tokens")),
-                    cached_tokens=_int(last.get("cached_input_tokens")),
-                    output_tokens=_int(last.get("output_tokens")),
+                    input_tokens=raw_in,
+                    uncached_input_tokens=uncached,
+                    cache_write_tokens=cw,
+                    cached_tokens=cached,
+                    output_tokens=out_tok,
                     reasoning_tokens=_int(last.get("reasoning_output_tokens")),
                     total_tokens=_int(last.get("total_tokens")),
                     model_calls=1,
                     api_ms=None,
                     cost_usd=None,
-                    model=None,
+                    api_equiv_usd=val.api_equiv_usd,
+                    flagship_equiv_tokens=val.flagship_equiv_tokens,
+                    model=current_model,
                     source="codex/rollout.jsonl#token_count",
                 )
             )
@@ -354,74 +453,135 @@ def _iter_files(root: Path, pattern: str) -> list[Path]:
     return found
 
 
+def _parser_for(provider: str):
+    return {
+        "grok": parse_grok_updates,
+        "claude": parse_claude_transcript,
+        "codex": parse_codex_rollout,
+        "agy": parse_agy_transcript,
+    }[provider]
+
+
+def _session_id_for(provider: str, path: Path) -> str:
+    if provider == "grok":
+        return path.parent.name
+    if provider == "codex":
+        return _codex_session_id(path)
+    if provider == "agy":
+        return path.parents[2].name if len(path.parents) >= 3 else path.parent.name
+    return path.stem
+
+
+def _harvest_sources(
+    *,
+    grok_root: Path | None,
+    claude_root: Path | None,
+    codex_root: Path | None,
+    agy_root: Path | None,
+    providers: tuple[str, ...],
+) -> list[SpendSource]:
+    explicit = any(r is not None for r in (grok_root, claude_root, codex_root, agy_root))
+    if not explicit:
+        return discover_sources(providers=providers)
+    out: list[SpendSource] = []
+    if "grok" in providers and grok_root is not None:
+        out.append(SpendSource("grok", grok_root, "updates.jsonl", None, "local"))
+    if "claude" in providers and claude_root is not None:
+        out.append(SpendSource("claude", claude_root, "*.jsonl", None, "local"))
+    if "codex" in providers and codex_root is not None:
+        out.append(SpendSource("codex", codex_root, "rollout-*.jsonl", None, "local"))
+    if "agy" in providers and agy_root is not None:
+        out.append(SpendSource("agy", agy_root, "transcript.jsonl", None, "local"))
+    return out
+
+
 def harvest(
     *,
     dest: str | Path | None = None,
     grok_root: Path | None = None,
     claude_root: Path | None = None,
     codex_root: Path | None = None,
+    agy_root: Path | None = None,
     max_seconds: float | None = None,
-    providers: tuple[str, ...] = ("grok", "claude", "codex"),
+    providers: tuple[str, ...] = ("grok", "claude", "codex", "agy"),
 ) -> dict[str, Any]:
-    """Scan local session files; append unseen turns. Never raises."""
+    """Scan local and configured multi-profile session files; append unseen turns."""
     started = time.monotonic()
     dest_p = spend_path(dest)
     cursor_p = spend_cursor_path(dest_p)
     cursor = _load_cursor(cursor_p)
+    reharvest_cutoff: float | None = None
+    if cursor.get("parser_version") != HARVEST_PARSER_VERSION:
+        reharvest_cutoff = time.time() - REHARVEST_WINDOW_DAYS * 86400
     seen = load_seen_keys(dest_p)
     new_rows: list[dict[str, Any]] = []
     scanned = 0
     skipped = 0
     timed_out = False
 
-    jobs: list[tuple[str, Path, Any]] = []
-    if "grok" in providers:
-        for p in _iter_files(grok_root or GROK_SESSIONS, "updates.jsonl"):
-            jobs.append(("grok", p, parse_grok_updates))
-    if "claude" in providers:
-        root = claude_root or CLAUDE_PROJECTS
-        for p in _iter_files(root, "*.jsonl"):
-            jobs.append(("claude", p, parse_claude_transcript))
-    if "codex" in providers:
-        for p in _iter_files(codex_root or CODEX_SESSIONS, "rollout-*.jsonl"):
-            jobs.append(("codex", p, parse_codex_rollout))
+    sources = _harvest_sources(
+        grok_root=grok_root,
+        claude_root=claude_root,
+        codex_root=codex_root,
+        agy_root=agy_root,
+        providers=providers,
+    )
+    jobs: list[tuple[SpendSource, Path]] = []
+    for src in sources:
+        for p in _iter_files(src.root, src.pattern):
+            jobs.append((src, p))
+    # Scan newest files first across all profiles/nodes so time-capped runs catch recent turns.
+    jobs.sort(key=lambda item: item[1].stat().st_mtime if item[1].exists() else 0, reverse=True)
 
+    cursor["_dirty_paths"] = set()
+    pending_writes: list[dict[str, Any]] = []
     try:
-        for provider, path, parser in jobs:
+        for src, path in jobs:
             if max_seconds is not None and (time.monotonic() - started) >= max_seconds:
                 timed_out = True
                 break
-            if _unchanged(cursor, path):
+            if _unchanged(cursor, path, reharvest_cutoff=reharvest_cutoff):
                 skipped += 1
                 continue
             scanned += 1
-            if provider == "grok":
-                sid = path.parent.name
-            elif provider == "codex":
-                sid = _codex_session_id(path)
-            else:
-                sid = path.stem
+            sid = _session_id_for(src.provider, path)
             try:
-                parsed = parser(path, sid)
+                parsed = _parser_for(src.provider)(
+                    path, sid, account=src.account, node=src.node
+                )
             except Exception:
                 _mark(cursor, path, 0)
                 continue
             added = 0
+            fresh: list[dict[str, Any]] = []
             batch: list[dict[str, Any]] = []
+            allow_backfill = reharvest_cutoff is not None and is_database(dest_p)
             for row in parsed:
                 k = turn_key(row)
                 if k in seen:
+                    if allow_backfill:
+                        batch.append(row)
                     continue
                 seen.add(k)
+                fresh.append(row)
                 batch.append(row)
                 added += 1
             if batch:
-                _append_rows(dest_p, batch)
-                new_rows.extend(batch)
+                pending_writes.extend(batch)
+                if fresh:
+                    new_rows.extend(fresh)
+                if len(pending_writes) >= 5000:
+                    _append_rows(dest_p, pending_writes)
+                    pending_writes.clear()
             _mark(cursor, path, added)
     finally:
+        if pending_writes:
+            _append_rows(dest_p, pending_writes)
+            pending_writes.clear()
         cursor["updated_at"] = _now().isoformat(timespec="seconds")
         cursor["dest"] = str(dest_p)
+        if not timed_out:
+            cursor["parser_version"] = HARVEST_PARSER_VERSION
         _save_cursor(cursor_p, cursor)
 
     return {

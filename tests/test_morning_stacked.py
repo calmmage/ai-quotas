@@ -148,4 +148,4 @@ def test_caption_keeps_money_lines_and_stays_under_the_limit():
     assert caption.count("<blockquote expandable>") == 2
     quiet = morning.format_caption(today=NOW, left="Claude 60%", alerts=[], tz=timezone.utc,
                                    money={"visible": [], "fold": []})
-    assert quiet == "morning quotas · Fri 13 Nov\nClaude 60%\nno alerts since yesterday"
+    assert quiet == "<b>morning quotas · Fri 13 Nov</b>\nClaude 60%\nno alerts since yesterday"

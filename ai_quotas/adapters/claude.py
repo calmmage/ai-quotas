@@ -218,14 +218,23 @@ def _fetch_usage(token: str, url: str = USAGE_URL) -> dict[str, Any]:
         return json.loads(resp.read().decode())
 
 
-def _profile_email(token: str) -> str | None:
-    """Email of the login this token belongs to; None when the call fails."""
+def _fetch_profile(token: str) -> tuple[str | None, dict[str, Any] | None]:
+    """Return (email, profile_payload) for the login this token belongs to."""
     try:
         data = _fetch_usage(token, PROFILE_URL)
     except Exception:
-        return None
-    account = data.get("account") if isinstance(data, dict) else None
-    return normalize_account(account.get("email")) if isinstance(account, dict) else None
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    account = data.get("account") if isinstance(data.get("account"), dict) else None
+    email = normalize_account(account.get("email")) if isinstance(account, dict) else None
+    return email, data
+
+
+def _profile_email(token: str) -> str | None:
+    """Email of the login this token belongs to; None when the call fails."""
+    email, _ = _fetch_profile(token)
+    return email
 
 
 def _slug(name: str) -> str:
@@ -532,14 +541,24 @@ def _rows_from_usage(
     if not isinstance(data, dict):
         return _fail(ts, "error", "usage response is not an object"), None
 
-    rows = _usage_rows(ts, data, plan)
+    account, profile = _fetch_profile(token)
+    from ai_quotas import live_subscriptions
+
+    live_plan = live_subscriptions.derive_claude_plan(profile, plan)
+    rows = _usage_rows(ts, data, live_plan)
     if not rows:
         return _fail(
             ts,
             "unavailable",
             "usage response had no limits[] rows and no legacy utilization buckets",
         ), None
-    account = _profile_email(token)
+    if account:
+        try:
+            live_subscriptions.record_from_claude_probe(
+                account, profile, data, oauth_plan=plan, ts=ts, refresh_reason="sampler"
+            )
+        except Exception:
+            pass
     if known_resets is None:
         rows.extend(_boost_rows(ts, data))
     elif known_resets:
@@ -687,24 +706,39 @@ def snapshot(ts: str, *, homes: list[Path] | None = None) -> list[dict]:
     """Return claude quota rows for the default login and every extra home. Never raises."""
     try:
         rows = _snapshot_default(ts)
-        seen = {normalize_account(r.get("account")) for r in rows} - {None}
+        ok_accounts = {
+            normalize_account(r.get("account"))
+            for r in rows
+            if r.get("status") == "ok" and r.get("account")
+        } - {None}
+        # Track failed extra homes per account so a dead Orca auth dir never
+        # blocks a fresh ~/.claude-profiles/<name> login for the same email.
+        failed_by_account: dict[str, list[dict[str, Any]]] = {}
         for home in homes if homes is not None else claude_homes():
             try:
                 stored = home_email(home)
-                if stored and stored in seen:
-                    continue  # same login as one already probed
+                if stored and stored in ok_accounts:
+                    continue  # same login already probed ok
                 extra = _snapshot_home(ts, home, stored)
                 account = next((normalize_account(r.get("account")) for r in extra if r.get("account")), None)
-                if not account or account in seen:
+                if not account or account in ok_accounts:
                     # Unattributable rows would land on the default login's series.
                     continue
-                rows.extend(extra)
-                seen.add(account)
+                if any(r.get("status") == "ok" for r in extra):
+                    rows.extend(extra)
+                    ok_accounts.add(account)
+                    failed_by_account.pop(account, None)
+                else:
+                    failed_by_account.setdefault(account, extra)
             except Exception as exc:
                 account = home_email(home)
-                if account and account not in seen:
-                    rows.extend(_mark(_fail(ts, "error", f"extra login: {exc}"),
-                                      account=account, default=False))
+                if account and account not in ok_accounts:
+                    failed_by_account.setdefault(
+                        account,
+                        _mark(_fail(ts, "error", f"extra login: {exc}"), account=account, default=False),
+                    )
+        for extra in failed_by_account.values():
+            rows.extend(extra)
         return rows
     except Exception as exc:
         return _fail(ts, "error", f"unexpected: {exc}")

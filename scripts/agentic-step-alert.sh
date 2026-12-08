@@ -4,7 +4,7 @@
 #
 # Telegram path (same as daily-plots-bot / calmlib service bot):
 #   resolve CALMMAGE_SERVICE_BOT_TOKEN_PROD + CALMMAGE_SERVICE_BOT_CHAT_ID
-#   via Engine Keys, then Bot API sendMessage (stdlib urllib).
+#   via Engine Keys, then Lev's card through tg_kit.deliver (rich → HTML → plain).
 # Healthchecks is a dead-man's switch (alerts when THIS job does not run).
 # Optional: set CALMMAGE_HEALTHCHECKS_PING_KEY and the check slug
 # AI_QUOTAS_AGENTIC_STEP_HC_SLUG to ping success/fail after the verdict.
@@ -32,42 +32,30 @@ rc=$?
 printf '%s\n' "$verdict"
 
 send_telegram() {
-  AGENTIC_STEP_ALERT_TEXT="$1" \
+  # Lev's card (tg_kit, write:telegram-formatting): bold title, one line, the rest in a named fold.
+  AGENTIC_STEP_VERDICT="$1" AGENTIC_STEP_SINCE="$SINCE" \
   "$HOME/calm/projects/p-engine/.venv/bin/python" - "$REPO" "$TOKEN_KEY" "$CHAT_KEY" "$CHAT_KEY_FALLBACK" <<'PYKEYS'
-import json, os, sys, runpy, urllib.error, urllib.parse, urllib.request
+import html, json, os, runpy, sys
 from pathlib import Path
+import tg_kit
 bridge = runpy.run_path(str(Path(sys.argv[1]) / "ai_quotas/keys_bridge.py"))
 resolve = bridge["resolve"]
 token = resolve(sys.argv[2])
 chat = resolve(sys.argv[3]) or resolve(sys.argv[4])
 if not token or not chat:
     sys.exit("agentic-step-alert: credential unavailable")
-text = os.environ["AGENTIC_STEP_ALERT_TEXT"]
-body = urllib.parse.urlencode(
-    {"chat_id": chat, "text": text[:4000], "disable_web_page_preview": "true"}
-).encode()
-req = urllib.request.Request(
-    f"https://api.telegram.org/bot{token}/sendMessage",
-    data=body,
-    method="POST",
-    headers={"Content-Type": "application/x-www-form-urlencoded"},
-)
-try:
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = resp.read().decode("utf-8", "replace")
-except urllib.error.HTTPError as exc:
-    print(f"agentic-step-alert: telegram HTTP {exc.code}", file=__import__("sys").stderr)
-    raise SystemExit(2)
-except urllib.error.URLError as exc:
-    print("agentic-step-alert: Telegram request failed", file=sys.stderr)
-    raise SystemExit(2)
-ok = False
-try:
-    ok = bool(json.loads(raw).get("ok"))
-except json.JSONDecodeError:
-    pass
-if not ok:
-    print("agentic-step-alert: telegram send not ok", file=__import__("sys").stderr)
+d = json.loads(os.environ["AGENTIC_STEP_VERDICT"])
+since = os.environ["AGENTIC_STEP_SINCE"]
+tokens, usd = d.get("total_tokens") or 0, d.get("cost_usd")
+line = " · ".join(x for x in (f"{tokens / 1e6:.1f}M tokens",
+                              f"{usd:.2f} USD" if isinstance(usd, (int, float)) else "") if x)
+why = "<br>".join(html.escape(r) for r in d.get("reasons") or [])
+card = (f"<p><b>{{fire}} agentic_step burn high · {html.escape(since)}</b></p><p>{line}</p>"
+        f"<details><summary>thresholds and command</summary><p>{why}</p>"
+        f"<p><code>ai-quotas spend --agentic-step --since {html.escape(since)}</code></p></details>")
+res = tg_kit.deliver(tg_kit.http_api(token, timeout=30), int(chat), card, auto_icons=False)
+if not res.get("ok"):
+    print(f"agentic-step-alert: telegram {res.get('description') or 'send not ok'}", file=sys.stderr)
     raise SystemExit(2)
 print("agentic-step-alert: telegram sent")
 PYKEYS
@@ -86,15 +74,7 @@ hc_ping() {
 }
 
 if [[ "$rc" -eq 1 ]]; then
-  tokens="$(printf '%s' "$verdict" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('total_tokens'))")"
-  usd="$(printf '%s' "$verdict" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('cost_usd'))")"
-  reasons="$(printf '%s' "$verdict" | python3 -c "import json,sys; d=json.load(sys.stdin); print('; '.join(d.get('reasons') or []))")"
-  msg="ai-quotas agentic_step burn is substantial (${SINCE})
-tokens=${tokens}  usd=${usd}
-${reasons}
-
-ai-quotas spend --agentic-step --since ${SINCE}"
-  send_telegram "$msg" || echo "agentic-step-alert: telegram delivery failed" >&2
+  send_telegram "$verdict" || echo "agentic-step-alert: telegram delivery failed" >&2
   hc_ping "/fail"
 else
   hc_ping ""

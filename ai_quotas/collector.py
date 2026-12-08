@@ -209,7 +209,10 @@ def sample_all_split(
                 row["ts"] = ts
                 if "provider" not in row or not row["provider"]:
                     row["provider"] = name
-                if row.get("provider") in core.RETIRED_PROVIDERS:
+                if (
+                    row.get("provider") in core.RETIRED_PROVIDERS
+                    or (row.get("provider"), row.get("window")) in core.AGY_CLAUDE_GPT_WINDOWS
+                ):
                     continue
                 if is_reset_credit_row(row):
                     credits.append(row)
@@ -266,13 +269,14 @@ def sample_now(
     ts: str | None = None,
     adapters: dict[str, SnapshotFn] | None = None,
     providers: tuple[str, ...] | list[str] | None = None,
+    progress: bool = False,
 ) -> list[dict[str, Any]]:
     """Run adapters and optionally append to the samples file.
 
     ``providers`` probes only those names (see :func:`sample_all_split`).
     """
     return sample_now_split(
-        path=path, append=append, ts=ts, adapters=adapters, providers=providers
+        path=path, append=append, ts=ts, adapters=adapters, providers=providers, progress=progress
     )[0]
 
 

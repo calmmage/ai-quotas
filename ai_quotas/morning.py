@@ -20,7 +20,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from ai_quotas import core
+from ai_quotas import availability, core
+from ai_quotas.availability_png import availability_png
 from ai_quotas.accounts import primary_accounts, primary_only
 from ai_quotas.alert_plot import PLOT_WINDOWS, plot_png
 from ai_quotas.alert_text import app_name, local_tz, login_tag, logins_by_app
@@ -56,6 +57,22 @@ def _panels(all_samples: list[dict[str, Any]], now: datetime) -> list[tuple[str,
             accounts = [primaries.get(provider)]  # type: ignore[list-item]
         out.extend((provider, account) for account in accounts)
     return out
+
+
+def _panel_names(all_samples: list[dict[str, Any]], stacks: dict[str, dict[str, Any]],
+                 now: datetime) -> list[str]:
+    """Names of panels that would render as photos, without drawing PNGs."""
+    shown: list[str] = []
+    seen_stack: set[str] = set()
+    for provider, account in _panels(all_samples, now):
+        if provider in seen_stack:
+            continue
+        if provider in stacks:
+            seen_stack.add(provider)
+            shown.append(f"{stacks[provider]['title']} stack")
+        else:
+            shown.append(f"{app_name(provider)} {login_tag(account)}".strip())
+    return shown[:MAX_PHOTOS]
 
 
 def _photos(all_samples: list[dict[str, Any]], stacks: dict[str, dict[str, Any]], now: datetime,
@@ -121,7 +138,8 @@ def format_caption(*, today: datetime, left: str, alerts: list[dict[str, Any]], 
                    money: dict[str, list[str]] | None = None) -> str:
     """Telegram HTML under the caption limit.
 
-    Visible: date, remaining per app, the money lines worth attention, the alert count.
+    Visible: the bold date title (Lev's card), remaining per app, the money lines worth
+    attention, the alert count. An album caption stays standard HTML: a rich card cannot carry uploads.
     Folded: the money details, then the alert lines (trimmed to fit, «+N more»).
     """
     head = f"morning quotas · {today:%a} {today.day} {today:%b}"
@@ -138,7 +156,7 @@ def format_caption(*, today: datetime, left: str, alerts: list[dict[str, Any]], 
     summary = (f"{count} alert since yesterday" if count == 1
                else f"{count} alerts since yesterday" if count else "no alerts since yesterday")
     fold = lambda rows: "\n<blockquote expandable>" + html.escape("\n".join(rows)) + "</blockquote>"
-    out = "\n".join(html.escape(x) for x in (head, second, *money_shown) if x)
+    out = "\n".join([f"<b>{html.escape(head)}</b>", *(html.escape(x) for x in (second, *money_shown) if x)])
     used = len(head) + len(second) + sum(len(x) + 1 for x in money_shown) + 2
     if money_fold:
         # The money details keep their own fold; drop its last lines if it alone would not fit.
@@ -161,18 +179,31 @@ def format_caption(*, today: datetime, left: str, alerts: list[dict[str, Any]], 
 
 
 def build(*, path: str | Path | None = None, state_file: str | Path | None = None,
-          now: datetime | None = None, panels_file: str | Path | None = None) -> dict[str, Any]:
+          now: datetime | None = None, panels_file: str | Path | None = None,
+          include_photos: bool = True, since: datetime | None = None) -> dict[str, Any]:
     moment = now or datetime.now(timezone.utc)
     moment = moment.replace(tzinfo=moment.tzinfo or timezone.utc)
     tz = local_tz()
     local = moment.astimezone(tz)
-    all_samples = core.load_samples(path if path is not None else samples_path(), all_accounts=True)
+    all_samples = core.load_samples(
+        path if path is not None else samples_path(), all_accounts=True, since=since,
+    )
     result = core.evaluate(primary_only(all_samples, all_samples), now=moment)
-    since = (local.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1))
-    alerts = read_log(state_file, since=since.astimezone(timezone.utc))
+    since_alerts = (local.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1))
+    alerts = read_log(state_file, since=since_alerts.astimezone(timezone.utc))
     doc = load_panels(panels_file, now=moment)
     stacks = build_stacks(doc)
-    photos, shown = _photos(all_samples, stacks, moment, tz)
+    if include_photos:
+        photos, shown = _photos(all_samples, stacks, moment, tz)
+    else:
+        photos, shown = [], _panel_names(all_samples, stacks, moment)
+    # Petr, 8 Dec 2026: «I want that section to be the new. So first of all, it should be part of
+    # our daily Telegram AI quotas report» — the Weekly availability squares open the album.
+    squares = availability.accounts(doc, moment.timestamp()) if doc else []
+    picture = availability_png(squares, written=_written(doc), tz=tz) if include_photos else None
+    if picture or (squares and not include_photos):
+        photos = ([picture] if picture else []) + photos[:MAX_PHOTOS - 1]
+        shown = ["Weekly availability", *shown[:MAX_PHOTOS - 1]]
     recent = _fresh_apps(all_samples, moment)
     # Plan value used, unused value, banked resets, API credits (panels.json; spend per day is in it).
     money = money_section(doc, spend_rows=None, now=moment, tz=tz)
@@ -180,6 +211,13 @@ def build(*, path: str | Path | None = None, state_file: str | Path | None = Non
                              money=money)
     return {"date": local.date().isoformat(), "caption": caption, "photos": photos,
             "panels": shown, "alerts": len(alerts)}
+
+
+def _written(doc: dict[str, Any] | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str((doc or {}).get("written_at")).replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 def due(state: dict[str, Any], now: datetime) -> bool:

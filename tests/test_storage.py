@@ -131,3 +131,41 @@ def test_legacy_import_rejects_changed_line(tmp_path: Path):
     report = import_jsonl(db, source, kind="samples")
     assert report["rejected"] == 1
     assert row_counts(db)["samples"] == 1
+
+
+def test_spend_v5_backfill_preserves_insert_count_and_loads_enriched(tmp_path: Path):
+    from ai_quotas.storage import load_spend_enriched, schema_version
+
+    db = tmp_path / "ai-quotas.sqlite3"
+    base = {
+        "kind": "turn",
+        "provider": "claude",
+        "session_id": "s1",
+        "turn_id": "t1",
+        "ts": "2026-10-01T10:00:00+00:00",
+        "total_tokens": 1000,
+        "cost_usd": None,
+    }
+    assert append_spend(db, [base]) == 1
+    assert schema_version(db) == 5
+
+    enriched = {
+        **base,
+        "account": "alice@example.com",
+        "node": "local",
+        "model": "claude-opus-4-6",
+        "uncached_input_tokens": 200,
+        "cache_write_tokens": 100,
+        "cached_tokens": 600,
+        "output_tokens": 100,
+        "api_equiv_usd": 0.005,
+        "flagship_equiv_tokens": 1000,
+    }
+    # Backfilling an existing turn_key updates enrichment columns without counting as a new insert.
+    assert append_spend(db, [enriched]) == 0
+    rows = load_spend_enriched(db)
+    assert rows is not None and len(rows) == 1
+    assert rows[0]["account"] == "alice@example.com"
+    assert rows[0]["model"] == "claude-opus-4-6"
+    assert rows[0]["api_equiv_usd"] == 0.005
+    assert rows[0]["flagship_equiv_tokens"] == 1000

@@ -16,16 +16,59 @@ html.quota-dragging, html.quota-dragging * { cursor:grabbing !important; user-se
 .view-period { margin:4px 0 0; font-size:12px; opacity:.75; }
 .range-note[hidden] { display:none; }
 .provider-setup { padding:0 14px 14px; }
-.provider-setup > summary { padding:12px 0; cursor:pointer; font-size:14px; font-weight:600; }
+.provider-setup > summary {
+  list-style:none; display:inline-flex; align-items:center; gap:7px;
+  padding:12px 0; cursor:pointer; font-size:14px; font-weight:600;
+  transition:opacity .12s ease-out;
+}
+.provider-setup > summary::-webkit-details-marker { display:none; }
+.provider-setup > summary::before {
+  content:""; width:5px; height:5px; border-radius:50%; background:currentColor; opacity:.6;
+  transition:transform .14s ease-out, opacity .14s ease-out;
+}
+.provider-setup[open] > summary::before { opacity:1; transform:scale(1.25); }
+@media (hover: hover) { .provider-setup > summary:hover { opacity:.85; } }
 #setup-grid { display:grid; grid-template-columns:repeat(var(--cols, 2), minmax(0, 1fr)); gap:12px; }
+details.provider-setup:not([open]) #setup-grid { display:none; }
 .panel .usage-line { margin:0 0 4px; font-size:13px; font-weight:600; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .panel .usage-line small { font-weight:400; opacity:.65; }
 .panel.exhausted .usage-line { opacity:.42; }
 .token-empty { padding:0 16px 8px; font-size:12px; opacity:.7; }
 .layout-controls { position:relative; }
 .layout-controls > summary {
-  padding:6px 10px; border:1px solid #ccc; border-radius:6px;
-  cursor:pointer; font-weight:600; background:#fff;
+  list-style:none; display:inline-flex; align-items:center; gap:6px;
+  height:1.75rem; padding:0 9px; border:1px solid #ccc; border-radius:6px;
+  cursor:pointer; font-weight:600; line-height:1.2; background:#fff;
+  transition:border-color .12s ease-out, background-color .12s ease-out;
+}
+.layout-controls > summary::-webkit-details-marker { display:none; }
+.layout-controls > summary::before {
+  content:""; width:5px; height:5px; border-radius:50%; background:currentColor; opacity:.6;
+  transition:transform .14s ease-out, opacity .14s ease-out;
+}
+.layout-controls[open] > summary::before { opacity:1; transform:scale(1.25); }
+.controls select[data-plot-scale] {
+  height:1.75rem; padding:0 6px; border:1px solid #ccc; border-radius:6px;
+  background:#fff; color:inherit; font:inherit; font-weight:600; line-height:1.2; cursor:pointer;
+  transition:border-color .12s ease-out, background-color .12s ease-out;
+}
+.night .controls select[data-plot-scale] { background:#1a1e27; border-color:#333843; color:#e8e8e8; }
+.controls .stack-control {
+  display:inline-flex; align-items:center; gap:5px; white-space:nowrap;
+  padding:2px 6px; border-radius:6px; cursor:pointer;
+  transition:background-color .12s ease-out, color .12s ease-out;
+}
+.controls .stack-control input[type=checkbox] {
+  cursor:pointer; accent-color:#68a4d5; border-radius:3px;
+  transition:box-shadow .1s ease-out, transform .1s ease-out;
+}
+@media (hover: hover) {
+  .layout-controls > summary:hover { border-color:#7c8596; background:#f2f4f8; }
+  .night .layout-controls > summary:hover { border-color:#7c8596; background:#232836; }
+  .controls select[data-plot-scale]:hover { border-color:#7c8596; background:#f2f4f8; }
+  .night .controls select[data-plot-scale]:hover { border-color:#6a7080; background:#232836; }
+  .controls .stack-control:hover { background:rgba(136,143,152,.12); }
+  .controls .stack-control input[type=checkbox]:hover { box-shadow:0 0 0 3px rgba(104,164,213,.28); }
 }
 .layout-options {
   position:absolute; right:0; top:calc(100% + 8px); z-index:10;
@@ -73,6 +116,7 @@ html[data-view=phone] .panel .phead h2 .account-name { max-width:9.5rem; }
 .view-toggle {
   display:inline-grid; place-items:center; align-self:center; width:26px; height:26px; padding:0;
   border:0; border-radius:6px; background:transparent; color:inherit; opacity:.6; cursor:pointer;
+  transition:opacity .12s ease-out, background-color .12s ease-out;
 }
 .view-toggle:hover { opacity:1; background:#8882; }
 .view-toggle:focus-visible { outline:2px solid #5689b5; outline-offset:2px; }

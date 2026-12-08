@@ -132,9 +132,10 @@ function quotaScaleControls() {
   label.style.cssText = 'display:inline-flex;align-items:center;gap:5px;white-space:nowrap';
   label.title = 'Scale account plots by monthly plan price. Unknown price: assumed '
     + quotaScaleMoney(QUOTA_SCALE_ASSUMED_USD) + ', dashed and marked ?. Stacked plots are weighted already.';
-  label.innerHTML = 'scale<select data-plot-scale aria-label="Scale plots by plan price" style="height:2rem;padding:0 6px;border:1px solid #8888;border-radius:6px;background:transparent;color:inherit;font:inherit;font-weight:600">'
+  label.innerHTML = 'scale<select data-plot-scale aria-label="Scale plots by plan price">'
     + '<option value="none">none</option><option value="provider">by provider</option><option value="all">across all</option></select>';
   const select = label.querySelector('select');
+  select.title = label.title;
   select.value = quotaScaleMode;
   select.querySelectorAll('option').forEach(o => { o.title = QUOTA_SCALE_MODES[o.value]; });
   select.onchange = () => {

@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "AI quotas · Billing balances",
+  "description": "Updates your local AI quotas dashboard from signed-in OpenAI and Claude billing pages.",
+  "version": "1.0.1",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0EZaSpqdrP+NNlVMV/U5UopQjtIOIO5eCAfLY1mPMBUZPb6VUMMfqPWxhdcNHGeEMZqCjL4qfdyBlzqFcAeGJA4w/nzAZxAdAcf71GhYzbRhBMhrDA1ereRByqLUGxZqnkBkvZfBjCPuZdL/rd6AhRunpb8uxI471mVOu+scsBvE2ZeKDlhxXsh/LoJsOAXdbXpyPhbCOVDt0hihcMUHyIvfHn6D4FYRK0eIVsJICh6wUVVlbD3F/MMZMxO6cS5iOjhLTm3vyM+ASuEoqGjXyf/jgx0VV0QmPF41itomJ0JfgBIhGKb50rIfb6IgEJtocvW+Rgv/680KfkNQf3WcuQIDAQAB",
+  "permissions": ["alarms", "nativeMessaging", "scripting"],
+  "host_permissions": ["https://platform.openai.com/*", "https://platform.claude.com/*"],
+  "action": {"default_title": "Refresh API balances"},
+  "background": {"service_worker": "background.js", "type": "module"}
+}

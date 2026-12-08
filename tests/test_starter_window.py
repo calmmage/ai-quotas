@@ -16,7 +16,7 @@ def _row(ts, used, plan, resets_at, account):
     return {
         "ts": ts,
         "provider": "agy",
-        "window": "week_opus",
+        "window": "week_gemini_pro",
         "used_percent": used,
         "resets_at": resets_at,
         "plan": plan,
@@ -46,7 +46,7 @@ def _panel(tmp_path: Path, rows: list[dict]) -> dict:
         )["panels"].read_text(encoding="utf-8"))
     finally:
         reset_account_registry()
-    panels = [p for p in payload["panels"] if p["vendor"].startswith("Antigravity")]
+    panels = [p for p in payload["panels"] if p["vendor"].startswith("Gemini")]
     assert len(panels) == 1
     return panels[0]
 

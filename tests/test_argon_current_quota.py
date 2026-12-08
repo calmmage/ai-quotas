@@ -26,6 +26,48 @@ def test_partial_success_does_not_stop_before_production_summary():
     assert any(g['displayName']=='Gemini 4 Argon' for g in payload['groups'])
 
 
+def test_idle_production_summary_does_not_hide_daily_cli_usage():
+    reset_idle = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+    reset_active = (datetime.now(timezone.utc) + timedelta(days=6)).isoformat()
+    calls = []
+
+    def fetch(urls, token, body):
+        calls.append(urls[0])
+        if 'daily-cloudcode-pa.googleapis.com' in urls[0]:
+            return {"groups": [
+                {"displayName": "Gemini Models", "buckets": [
+                    dict(window="weekly", bucketId="gemini-weekly", remainingFraction=0.6633, resetTime=reset_active),
+                    dict(window="5h", bucketId="gemini-5h", remainingFraction=0.9751, resetTime=reset_active),
+                ]},
+            ]}, []
+        return {"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                dict(window="weekly", bucketId="gemini-weekly", remainingFraction=1.0, resetTime=reset_idle),
+                dict(window="5h", bucketId="gemini-5h", remainingFraction=1.0, resetTime=reset_idle),
+            ]},
+            {"displayName": "Gemini 4 Argon", "buckets": [
+                dict(window="weekly", bucketId="gemini-argon-wtu-weekly", remainingFraction=0.41, resetTime=reset_active),
+            ]},
+        ]}, []
+
+    payload = fetch_complete_quota(
+        'unused',
+        load=lambda _: ('aicode-consumers', 'Google AI Pro'),
+        fetch=fetch,
+        summary_urls=[
+            'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+            'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+        ],
+        quota_urls=['legacy'],
+    )
+    assert len(calls) == 2
+    by_group = {g['displayName']: g for g in payload['groups']}
+    by_bucket = {b['bucketId']: b for b in by_group['Gemini Models']['buckets']}
+    assert abs(by_bucket['gemini-weekly']['remainingFraction'] - 0.6633) < 1e-6
+    assert abs(by_bucket['gemini-5h']['remainingFraction'] - 0.9751) < 1e-6
+    assert by_group['Gemini 4 Argon']['buckets'][0]['remainingFraction'] == 0.41
+
+
 def test_argon_summary_does_not_overwrite_shared_gemini():
     seen=[]
     def shared(ts,payload):
@@ -64,9 +106,8 @@ def test_dashboard_uses_real_argon_sample_and_not_old_cap_zero(tmp_path):
     state=json.loads(subprocess.check_output(['node','-e',code],text=True))
     assert state['modelLimit'].startswith('Argon · 41% remaining')
     assert state['modelLimitUsable']
-    agy = _vendor_panel_payload(df, resets, 'Antigravity')
-    assert agy['source']['account'] == 'owner@example.test'
-    assert any(s['label'] == 'Claude+GPT week' for s in agy['series'])
+    from ai_quotas.plots.prep import panel_vendors
+    assert not any(v.startswith('Antigravity') for v in panel_vendors(df))
 
 
 def test_paid_subscription_does_not_invent_entitlement_or_argon(tmp_path, monkeypatch):
@@ -115,9 +156,7 @@ function panel(vendor, account, label, used) {
     usage_periods:[{t:1000,used_pct:used,allocation_usd:2}],underutilised:{events:[]}};
 }
 const raw=[panel('Gemini','first@example.test','Gemini week',20),
- panel('Antigravity','first@example.test','Claude+GPT week',60),
  panel('Gemini · second@example.test','second@example.test','Gemini week · second@example.test',30),
- panel('Antigravity · second@example.test','second@example.test','Claude+GPT week · second@example.test',80),
  {vendor:'Codex',configured:true,subscription:{provider:'codex'}}];
 const before=JSON.stringify(raw), out=quotaGooglePanels(raw);
 const starter=quotaGooglePanels(raw.map(p => ({...p,subscription:{...p.subscription,plan:'Antigravity Starter Quota'}})))[0];
@@ -130,12 +169,12 @@ console.log(JSON.stringify({before,after:JSON.stringify(raw),out,starter,remaini
     google=got['out'][0]
     assert google['vendor']=='Google'
     assert google['google_account']=='second@example.test'
-    assert [s['y'] for s in google['series']]==[[70],[20]]
+    assert [s['y'] for s in google['series']]==[[70]]
     assert len(google['google_accounts'])==2
     assert google['title']=='Google Pro'
-    assert len(google['usage_periods'])==2
+    assert len(google['usage_periods'])==1
     assert got['out'][1]['vendor']=='Codex'
     assert got['starter']['title']=='Google'
     assert got['starter']['google_accounts'][1]['plan']=='Starter quota'
-    assert got['remaining']=='Gemini 70% · Claude/GPT 20% remaining'
-    assert got['failed']=='Gemini unknown · Claude/GPT unknown remaining'
+    assert got['remaining']=='Gemini 70% remaining'
+    assert got['failed']=='Gemini unknown remaining'

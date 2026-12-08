@@ -143,7 +143,7 @@ def test_expiring_reset_notifies_without_a_burn():
     assert items[0]["fingerprint"].startswith("credit_expiring:codex:credit-0:")
     assert items[0]["resets_at"] == items[0]["expires_at"]
     text = format_message(items)
-    assert text.startswith("banked reset expires · Codex\n")
+    assert text.startswith("<b>banked reset expires · Codex</b>\n")
     assert "expires in 1d" in text
     assert "use it before reset" not in text
 

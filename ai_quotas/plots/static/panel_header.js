@@ -8,7 +8,7 @@ function quotaDate(t) {
 // Same clocks as ai_quotas/alerts.py spare reminders. Yellow = WARN, red = STOP.
 // A primary window at or under 5% remaining is used up (at the cap, or near zero).
 function quotaLimits() {
-  return { staleS: 2 * 3600, spare2dH: 48, spare1dH: 24, half: 50, quarter: 25, nearZero: 5 };
+  return { staleS: 2 * 3600, deadZoneS: 4 * 3600, spare2dH: 48, spare1dH: 24, half: 50, quarter: 25, nearZero: 5 };
 }
 function quotaShellQuote(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
@@ -129,15 +129,44 @@ function quotaCountdownText(at, nowMs) {
   if (d > 0) return `Resets in ${d}d ${pad(h)}:${pad(m)}:${pad(s)}`;
   return `Resets in ${pad(h)}:${pad(m)}:${pad(s)}`;
 }
+// True only when the latest reading shows an authentication / signed-out failure
+// (not transient network errors, timeouts, rate limits, or a sleeping laptop).
+function quotaNotSignedIn(p) {
+  if (!p) return false;
+  if (quotaReloginCommand(p)) return true;
+  const failing = quotaFailing(p);
+  if (!failing) return false;
+  if (/nodename nor servname|Name or service not known|Temporary failure in name resolution|Network is unreachable|timed out|HTTP (?:429|5\d\d)|HTTP Error 5\d\d|Service Unavailable/i.test(failing)) {
+    return false;
+  }
+  return /needs re-login|invalid_grant|expired\b|missing credentials|no stored credentials|no [a-z/ ]*oauth|no access ?token|no keychain item|token rejected|HTTP 401|unauthorized|signed out|not signed in|not logged in|verify your account|PERMISSION_DENIED/i.test(failing);
+}
+// Trailing missing data region: shown ONLY when the latest chunk is missing
+// for more than deadZoneS (4h) AND the account is not signed in now.
+function quotaDeadZone(p, nowMs) {
+  if (!p || p.stacked || !Number.isFinite(p.sampled_at)) return null;
+  const nowSec = (nowMs == null ? Date.now() : nowMs) / 1000;
+  const missingS = nowSec - p.sampled_at;
+  if (!(missingS > quotaLimits().deadZoneS)) return null;
+  if (!quotaNotSignedIn(p)) return null;
+  return {
+    start: p.sampled_at,
+    end: nowSec,
+    missingS,
+    reason: quotaShortReason(quotaFailing(p)) || 'signed out',
+  };
+}
 // Stale Claude / Codex / Grok get a shell command that launches the troubleshooting agent.
 function quotaPanelState(p, nowMs) {
   const nowSec = nowMs / 1000;
   const provider = (p.subscription && p.subscription.provider) || '';
   const stale = Number.isFinite(p.sampled_at) && nowSec - p.sampled_at > quotaLimits().staleS;
+  const deadZone = quotaDeadZone(p, nowMs);
   const fixable = stale && ['claude', 'codex', 'grok'].includes(provider);
   const exhausted = quotaExhausted(p, nowSec);
   return {
     stale,
+    deadZone,
     modelLimit: quotaArgonLimit(p, nowSec),
     modelLimitMuted: quotaArgonUnmeasured(p),
     modelLimitUsable: !!(p.argon_quota && p.argon_quota.status === 'ok' && p.argon_quota.used_percent < 95)
@@ -276,7 +305,18 @@ function quotaSampleSummary(rows, account) {
     const reason = list.map(r => r.reason).find(Boolean);
     return reason ? `Check failed · ${quotaShortReason(reason)}` : 'Check failed';
   }
-  const week = ok.find(r => r.window === 'week') || ok[0];
+  const allModels = ok.find(r => r.window === 'week');
+  const fable = ok.find(r => r.window === 'week_fable');
+  if (fable || list.some(r => r.provider === 'claude')) {
+    const left = r => Math.max(0, Math.round(100 - r.used_percent));
+    const opusLeft = allModels && left(allModels);
+    const scopedLeft = fable && left(fable);
+    const fableLeft = opusLeft === 0 || scopedLeft === 0 ? 0
+      : allModels && fable ? Math.min(opusLeft, scopedLeft) : null;
+    const percent = value => value == null ? '—' : value + '%';
+    return `Checked · Opus ${percent(opusLeft)} · Fable ${percent(fableLeft)} remaining`;
+  }
+  const week = allModels || ok[0];
   const left = Math.max(0, Math.round(100 - week.used_percent));
   const label = week.window || 'quota';
   return `Checked · ${label} ${left}% remaining`;
@@ -427,8 +467,20 @@ function quotaRenderWarnings(section, items) {
   const button = section.querySelector('.quota-warning');
   button.hidden = !items.length;
   if (button.hidden && button.popoverTargetElement?.matches(':popover-open')) button.popoverTargetElement.hidePopover();
-  quotaSetHtml(section.querySelector('.status-details'), items.map(i =>
-    `<p><strong>${quotaEscape(i.text)}</strong>${i.detail && i.detail !== i.text ? '<br>'+quotaEscape(i.detail) : ''}</p>`).join(''));
+  const sanityItem = items.find(i => i.sanityTab);
+  const isSubsAlert = sanityItem && sanityItem.sanityTab === 'subscriptions';
+  const bodyHtml = '<ul class="status-bullets">' + items.map(i =>
+    `<li><strong>${quotaEscape(i.text)}</strong>${i.detail && i.detail !== i.text ? '<span class="status-detail-sub">'+quotaEscape(i.detail)+'</span>' : ''}</li>`).join('') + '</ul>' +
+    (sanityItem ? `<button type="button" class="sanity-compare-btn" data-sanity-tab="${quotaEscape(sanityItem.sanityTab)}" title="${isSubsAlert ? 'Open Subscriptions tab to act on employer-seat alerts' : 'Open Cost &amp; Billing Check dialog'}">${isSubsAlert ? 'View action in Subscriptions ›' : 'Compare subscriptions &amp; invoices ›'}</button>` : '');
+  const details = section.querySelector('.status-details');
+  quotaSetHtml(details, bodyHtml);
+  const cmpBtn = details && details.querySelector('.sanity-compare-btn');
+  if (cmpBtn) {
+    cmpBtn.onclick = () => {
+      if (button.popoverTargetElement?.matches(':popover-open')) button.popoverTargetElement.hidePopover();
+      if (typeof quotaOpenSanityModal === 'function') quotaOpenSanityModal(cmpBtn.dataset.sanityTab);
+    };
+  }
 }
 function quotaApplyPanelChrome(section, p, nowMs) {
   if (!section || !p) return;
@@ -446,6 +498,9 @@ function quotaApplyPanelChrome(section, p, nowMs) {
   const hoursLeft = (Date.parse(credit?.next_expiry) - now) / 3600000;
   if (credit?.available > 0 && hoursLeft > 0 && hoursLeft <= 168 && now - Date.parse(credit.checked_at) <= 7200000)
     warnings.push({text:'Unused reset credits expire '+quotaStamp(Date.parse(credit.next_expiry)/1000)});
+  for (const a of (p.sanity_alerts || [])) {
+    warnings.push({text: a.title, detail: a.detail, sanityTab: a.tab || 'proportions'});
+  }
   quotaRenderWarnings(section, warnings);
   section.classList.toggle('spare-warn', state.spare === 'warn');
   section.classList.toggle('spare-stop', state.spare === 'stop');
@@ -597,8 +652,8 @@ function quotaDisplayTitle(p) {
     if (/starter/i.test(blob) || /free/i.test(blob)) return product + ' Free';
     return product;
   };
-  if (base === 'Gemini') return googleProduct('Gemini');
-  if (base === 'Antigravity' || provider === 'agy' || provider === 'antigravity' || provider === 'gemini') {
+  if (base === 'Gemini' || provider === 'agy' || provider === 'gemini') return googleProduct('Gemini');
+  if (base === 'Antigravity' || provider === 'antigravity') {
     return googleProduct('Antigravity');
   }
 
@@ -624,7 +679,7 @@ function quotaDisplayTitle(p) {
 // changing this selector changes the view, never the CLI's authentication.
 function quotaGooglePanels(panels) {
   const groups = new Map();
-  const google = p => ['Gemini', 'Antigravity'].includes((p.vendor || '').split(' · ')[0])
+  const google = p => (p.vendor || '').split(' · ')[0] === 'Gemini'
     && p.subscription && p.subscription.provider === 'agy';
   panels.filter(google).forEach(p => {
     const account = (p.source && p.source.account) || p.account;
@@ -657,6 +712,8 @@ function quotaGooglePanels(panels) {
     resets:rows.flatMap(p => p.resets || []),
     usage_periods:rows.flatMap(p => p.usage_periods || []),
     underutilised:{...main.underutilised, events:rows.flatMap(p => (p.underutilised || {}).events || [])},
+    token_calibration:main.token_calibration || (rows.find(p => p.token_calibration) || {}).token_calibration || null,
+    sanity_alerts:[...new Map(rows.flatMap(p => p.sanity_alerts || []).map(a => [a.kind + '|' + a.title, a])).values()],
   };
   let inserted = false;
   return panels.flatMap(p => {
@@ -702,13 +759,235 @@ function quotaSeriesLegend(panel, label) {
 }
 function quotaGoogleRemaining(p, nowSec = Date.now()/1000) {
   return (p.series || []).filter(s => !s.dim && !/Argon|5h/.test(s.label)).map(s => {
-    const label = quotaSeriesLegend(p, s.label).replace(/ week$/, '').replace('Claude+GPT', 'Claude/GPT');
+    const label = quotaSeriesLegend(p, s.label).replace(/ week$/, '');
     const i = s.y.findLastIndex(y => typeof y === 'number');
     const missing = label === 'Gemini' && (p.missing_windows || []).some(r => r.window.startsWith('week'));
     const fresh = i >= 0 && nowSec - s.t[i] <= quotaLimits().staleS && !missing && !(p.source || {}).failing;
     return `${label} ${fresh ? Math.round(s.y[i])+'%' : 'unknown'}`;
   }).join(' · ') + ' remaining';
 }
+const QUOTA_LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]', 'home', 'quotas', 'simple'];
+function quotaIsLocalEditor(settingsUrl) {
+  if (typeof location === 'undefined') return false;
+  if (QUOTA_LOCAL_HOSTS.includes(location.hostname)) return true;
+  if (!settingsUrl) return false;
+  try { return new URL(settingsUrl, location.href).origin === location.origin; } catch (_) { return false; }
+}
+const quotaResetChecks = new Map();
+// The dashboard tab selector normalises the hash to #quotas before chart paint.
+let quotaResetTarget = typeof location === 'undefined' ? null :
+  new URLSearchParams(location.hash.slice(1)).get('resets');
+function quotaResetDate(stamp) {
+  return new Intl.DateTimeFormat(undefined, {day:'numeric', month:'short', year:'numeric',
+    hour:'2-digit', minute:'2-digit', timeZoneName:'short'}).format(new Date(stamp));
+}
+function quotaRenderInventory(section, p) {
+  const trigger = section.querySelector('.reset-trigger');
+  if (!trigger || !p.reset_inventory) return;
+  const account = quotaPanelAccount(p);
+  const key = p.provider+':'+account;
+  const state = quotaResetChecks.get(key) || {};
+  quotaResetChecks.set(key, state);
+  const newest = r => Date.parse(r?.attempted_at || r?.checked_at || '') || 0;
+  const reading = state.result && newest(state.result) >= newest(p.reset_inventory)
+    ? state.result : p.reset_inventory;
+  const groups = (reading.groups || []).filter(g => !g.expires_at || Date.parse(g.expires_at) > Date.now());
+  const count = groups.reduce((n, g) => n + g.count, 0);
+  const known = Boolean(reading.checked_at);
+  const stale = known && Date.now() - Date.parse(reading.checked_at) > (p.provider === 'claude' ? 86400000 : 7200000);
+  const failed = reading.status === 'error' || Boolean(reading.error);
+  trigger.textContent = stale || failed ? 'Resets · unverified' : known ? 'Resets · '+count : 'Resets';
+  trigger.setAttribute('aria-label', (p.provider === 'codex' ? 'Codex limit resets for ' : 'Limit resets for ')+account);
+  const popup = trigger.popoverTargetElement;
+  popup.querySelector('.inventory-account').textContent = account;
+  popup.querySelector('.inventory-summary').textContent = known
+    ? count+(count === 1 ? ' reset' : ' resets')+(stale || failed ? ' last observed' : ' available')
+    : 'Limit resets unverified';
+  quotaSetHtml(popup.querySelector('.inventory-groups'), groups.map(g =>
+    '<div><strong>'+quotaEscape(g.title)+' × '+g.count+'</strong><time datetime="'+quotaEscape(g.expires_at || '')+'">'+
+    (g.expires_at ? quotaEscape(quotaResetDate(g.expires_at)) : 'Expiry not reported')+'</time></div>').join(''));
+  popup.querySelector('.inventory-checked').textContent = known
+    ? 'Verified '+quotaResetDate(reading.checked_at)+(stale ? ' · stale' : '') : '';
+  const error = String(state.error || reading.error || '').trim().split(/\r?\n/).pop();
+  popup.querySelector('.inventory-status').textContent = state.running ? 'Checking Claude…' :
+    error ? (reading.attempted_at && !state.error ? 'Check failed '+quotaResetDate(reading.attempted_at) : 'Check failed')+
+      ' · '+error : '';
+  // Existing email-only links open Claude. Qualified links distinguish providers sharing a login.
+  if (quotaResetTarget === key || (p.provider === 'claude' && quotaResetTarget === account)) {
+    quotaResetTarget = null;
+    requestAnimationFrame(() => {
+      trigger.scrollIntoView({block:'center'});
+      trigger.click();
+    });
+  }
+  if (p.provider !== 'claude') return;
+  const action = popup.querySelector('.inventory-check');
+  const shortcut = section.querySelector('.reset-check-now');
+  for (const button of [action, shortcut]) {
+    button.hidden = !state.token;
+    button.disabled = !!state.running;
+  }
+  shortcut.textContent = state.running ? 'Refreshing…' : '↻ Refresh';
+  shortcut.onclick = () => {
+    if (!popup.matches(':popover-open')) trigger.click();
+    action.click();
+  };
+  const endpoint = new URL('../api/reset-check', location.href);
+  endpoint.searchParams.set('account', account);
+  async function watch() {
+    // Each request completes quickly even when the Mac editor is behind a proxy.
+    state.running = true;
+    try {
+      for (let attempt = 0; attempt < 150; attempt++) {
+        const response = await fetch(endpoint, {cache:'no-store', signal:AbortSignal.timeout(8000)});
+        if (!response.ok) throw Error('Could not read the reset check');
+        const {job} = await response.json();
+        if (!job?.running) {
+          const result = job?.result;
+          if (!result || result.account !== account) throw Error('The check was interrupted');
+          if (result.status === 'ok' || result.attempted_at) state.result = result;
+          else state.error = result.error || 'The browser could not verify this account';
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 2000));
+      }
+      throw Error('The check is still running on the Mac');
+    } catch (e) { state.error = e.message || 'Reset check failed'; }
+    finally {
+      state.running = false;
+      quotaRenderInventory(section, p);
+    }
+  }
+  action.onclick = async () => {
+    if (state.running) return;
+    state.running = true;
+    state.error = null;
+    quotaRenderInventory(section, p);
+    try {
+      const res = await fetch(endpoint, {
+        method:'POST', headers:{'Content-Type':'application/json','X-Quota-Token':state.token},
+        body:JSON.stringify({account}), signal:AbortSignal.timeout(8000)
+      });
+      const result = await res.json();
+      if (!res.ok || result.account !== account) throw Error(result.error || 'Unexpected check response');
+      await watch();
+    } catch (e) { state.error = e.message || 'Reset check failed'; }
+    finally {
+      state.running = false;
+      quotaRenderInventory(section, p);
+    }
+  };
+  let editor;
+  try { editor = new URL(p.subscription.settings_url); } catch (_) {}
+  const onEditor = quotaIsLocalEditor(p.subscription.settings_url);
+  const link = popup.querySelector('.inventory-link');
+  link.hidden = onEditor || !editor || editor.protocol !== 'https:';
+  if (!link.hidden) {
+    editor.hash = 'resets='+encodeURIComponent(account);
+    link.href = editor.href;
+  }
+  if (!state.requested && onEditor) {
+    state.requested = true;
+    fetch(endpoint, {cache:'no-store'}).then(async res => {
+      if (res.ok) {
+        const capability = await res.json();
+        state.token = capability.token;
+        if (capability.job?.running && !state.running) {
+          state.running = true;
+          quotaRenderInventory(section, p);
+          void watch();
+        }
+      }
+      action.hidden = shortcut.hidden = !state.token;
+    }).catch(() => { state.requested = false; });
+  }
+}
+
+async function quotaRefreshAllResets(button) {
+  if (!button || button.disabled) return;
+  const settingsUrl = window._quotaRawData?.panels?.find(p => p.subscription?.settings_url)?.subscription?.settings_url || null;
+  if (!quotaIsLocalEditor(settingsUrl)) {
+    if (settingsUrl) window.open(settingsUrl, '_blank', 'noopener');
+    else button.title = 'Open the local Mac dashboard to refresh reset info.';
+    return;
+  }
+  const orig = 'Refresh reset info';
+  button.disabled = true;
+  button.textContent = 'Refreshing resets…';
+  try {
+    const endpoint = new URL('../api/reset-check?account=all', location.href);
+    const capRes = await fetch(endpoint, {cache:'no-store', signal:AbortSignal.timeout(8000)});
+    if (!capRes.ok) throw Error('Local reset refresh is unavailable on this server');
+    const {token} = await capRes.json();
+    // Kick live Codex + Claude samples in parallel so Codex reset credits refresh too.
+    const sampleUrl = new URL('../api/sample', location.href);
+    const samplePromises = ['codex', 'claude'].map(provider =>
+      fetch(sampleUrl, {
+        method:'POST',
+        headers:{'Content-Type':'application/json','X-Quota-Token':token},
+        body:JSON.stringify({provider}),
+        signal:AbortSignal.timeout(35000),
+      }).catch(() => null)
+    );
+    const postRes = await fetch(new URL('../api/reset-check', location.href), {
+      method:'POST',
+      headers:{'Content-Type':'application/json','X-Quota-Token':token},
+      body:JSON.stringify({account:'all'}),
+      signal:AbortSignal.timeout(8000),
+    });
+    if (!postRes.ok) {
+      const err = await postRes.json().catch(() => ({}));
+      throw Error(err.error || 'Could not start reset refresh');
+    }
+    let results = null;
+    for (let i = 0; i < 150; i++) {
+      const poll = await fetch(endpoint, {cache:'no-store', signal:AbortSignal.timeout(8000)});
+      if (!poll.ok) throw Error('Could not read reset refresh status');
+      const data = await poll.json();
+      if (!data.job?.running) {
+        results = data.job?.results || {};
+        break;
+      }
+      await new Promise(r => setTimeout(r, 2000));
+    }
+    await Promise.allSettled(samplePromises);
+    let okCount = 0, errCount = 0;
+    const notes = [];
+    for (const [acct, res] of Object.entries(results || {})) {
+      const key = 'claude:' + acct;
+      const st = quotaResetChecks.get(key) || {};
+      st.result = res;
+      st.running = false;
+      st.error = res?.status === 'error' ? res.error : null;
+      quotaResetChecks.set(key, st);
+      if (res?.status === 'ok') okCount++;
+      else { errCount++; notes.push(acct + ': ' + (res?.error || 'failed')); }
+    }
+    if (window._quotaRawData && typeof render === 'function') {
+      try {
+        const fresh = await fetch(new URL('../panels.json', location.href), {cache:'no-store'});
+        if (fresh.ok) render(await fresh.json());
+      } catch (_) {}
+    }
+    button.textContent = errCount
+      ? `Refreshed (${okCount} ok, ${errCount} issue)`
+      : `Resets refreshed (${okCount} ok)`;
+    button.title = notes.length ? notes.join('\n') : 'All configured Claude & Codex resets refreshed';
+  } catch (e) {
+    button.textContent = 'Refresh failed';
+    button.title = e.message || 'Could not refresh resets';
+  } finally {
+    button.disabled = false;
+    setTimeout(() => { if (!button.disabled) button.textContent = orig; }, 8000);
+  }
+}
+if (typeof document !== 'undefined' && document.addEventListener) {
+  document.addEventListener('DOMContentLoaded', () => {
+    const btn = document.querySelector('[data-refresh-resets]');
+    if (btn) btn.onclick = () => quotaRefreshAllResets(btn);
+  }, {once:true});
+}
+
 let quotaPopoverId = 0;
 let quotaPositionOpenPopover;
 if (typeof window !== 'undefined' && window.addEventListener) {
@@ -751,7 +1030,13 @@ function bindQuotaPopovers(head) {
     button.onclick = e => {
       e.preventDefault();
       if (pinned && popup.matches(':popover-open')) popup.hidePopover();
-      else { open(); pinned = true; }
+      else {
+        open();
+        pinned = true;
+        if (typeof quotaLogEvent === 'function') {
+          quotaLogEvent('panel_popover_open', button.getAttribute('aria-label') || popup.id || '', popup.id || '');
+        }
+      }
     };
     popup.onpointerenter = cancelClose;
     popup.onpointerleave = leave;
@@ -783,7 +1068,7 @@ function quotaHeader(p) {
   const provider = quotaEscape(p.subscription.provider);
   const settingsButton = missingPrice
     ? `<button type="button" class="subscription-edit" data-provider="${provider}" aria-label="Set subscription cost" title="Set subscription cost">Set cost</button>`
-    : `<button type="button" class="subscription-edit" data-provider="${provider}">Subscription settings</button>`;
+    : `<button type="button" class="subscription-edit" data-provider="${provider}" title="Edit subscription cost">$${Number(p.subscription.monthly_usd).toFixed(2)}/mo</button>`;
   const title = quotaDisplayTitle(p);
   const baseVendor = (p.vendor || '').split(' · ')[0].trim();
   const accounts = quotaAccountsForVendor(baseVendor);
@@ -796,8 +1081,14 @@ function quotaHeader(p) {
   const name = quotaEscape([title, showAccount && username].filter(Boolean).join(' '));
   return `<div class="value-summary">
     <h2><span class="vendor-name" title="${quotaEscape(tooltip)}">${quotaEscape(title)}</span>${showAccount && username ? `<span class="account-name" title="${quotaEscape(fullAccount)}">${quotaEscape(username)}</span>` : ''}
-    <button type="button" class="quota-tip-trigger" aria-label="Information for ${name}" aria-expanded="false" popovertarget="${id}-info">ⓘ</button>
-    <button type="button" class="quota-tip-trigger quota-warning" aria-label="Alerts for ${name}" aria-expanded="false" popovertarget="${id}-alert" hidden>⚠</button></h2>
+    ${p.reset_inventory && !p.stacked ? `<button type="button" class="quota-tip-trigger reset-trigger" title="Banked limit resets &amp; expiry for ${name}" aria-expanded="false" popovertarget="${id}-resets">Resets</button>` : ''}
+    ${p.provider === 'claude' && p.reset_inventory && !p.stacked ? `<button type="button" class="quota-tip-trigger reset-check-now" title="Refresh Claude limit resets for ${quotaEscape(fullAccount)}" hidden>↻ Refresh</button>` : ''}
+    <button type="button" class="quota-tip-trigger" aria-label="Information for ${name}" title="Details, 1% token calibration &amp; cost settings" aria-expanded="false" popovertarget="${id}-info"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.7" fill="none" stroke="currentColor" stroke-width="1.35"/><circle cx="8" cy="4.9" r=".9" fill="currentColor"/><path d="M8 7.3v4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
+    <button type="button" class="quota-tip-trigger quota-warning" aria-label="Alerts for ${name}" title="Cost proportion, billing or staleness alerts" aria-expanded="false" popovertarget="${id}-alert" hidden><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" d="M8 1.9 14.4 13.3H1.6L8 1.9z"/><path d="M8 5.9v3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="11.5" r=".85" fill="currentColor"/></svg></button></h2>
+    ${p.reset_inventory && !p.stacked ? `<div popover="auto" class="quota-popover inventory-popup" id="${id}-resets" role="region" aria-label="Limit resets">
+      <div class="inventory-account"></div><div class="inventory-heading"><strong class="inventory-summary"></strong>
+      <button class="inventory-check" type="button" hidden>Refresh reset info</button><a class="inventory-link" target="_blank" rel="noopener" hidden>Refresh on Mac ↗</a></div>
+      <div class="inventory-groups"></div><div class="inventory-checked"></div><div class="inventory-status" role="status"></div></div>` : ''}
     <div popover="auto" class="quota-popover quota-info" id="${id}-info" role="region" aria-label="Quota information">
     <p class="quota-reset-summary"></p>
     <aside class="credit-balance" aria-label="Credits" hidden></aside><aside class="reset-reserve" aria-label="Available quota resets"></aside>
@@ -807,6 +1098,7 @@ function quotaHeader(p) {
     ${p.declared_subscription ? `<p class="subscription-note">${quotaEscape(p.declared_subscription.plan)} subscription · confirmed by you.${p.declared_subscription.mismatch ? ` Google currently reports ${quotaEscape(p.declared_subscription.reported_plan || 'an unknown quota tier')} access.` : ''}</p>` : ''}
     <div class="value-row"><p class="value-line"></p>${missingPrice ? settingsButton : ''}</div>
     <p class="usage-line"></p>
+    <p class="token-calibration-line" hidden></p>
     <details class="value-details"><summary>Details & settings</summary>
       ${missingPrice ? '' : settingsButton}
       ${srcText ? `<p class="source-info">Source: <code>${quotaEscape(srcText)}</code></p>` : ''}
@@ -952,6 +1244,12 @@ function updateQuotaHeader(section, p, range) {
   positive.title = p.google_account ? 'Latest measured balance in each pool. Missing or stale readings stay unknown. Argon is shown separately.'
     : 'Observed quota periods ending in view plus the active period. Dollars value quota consumed, not output quality or cash savings. See Details for calculation.';
   section.querySelector('.pace-detail').textContent = !(p.missing_windows || []).length && gap != null && gap >= 5 ? `$${gap.toFixed(0)} of spendable quota is above budget pace. Use it before reset.` : '';
+  const calLine = section.querySelector('.token-calibration-line');
+  if (calLine) {
+    const calTxt = typeof quotaCalibrationLine === 'function' ? quotaCalibrationLine(p.token_calibration) : '';
+    calLine.hidden = !calTxt;
+    calLine.textContent = calTxt;
+  }
   const expired = events.filter(e => e.kind === 'expired_reset').length;
   const bonus = events.filter(e => e.kind === 'bonus_refill').length;
   section.querySelector('.value-breakdown').textContent =
@@ -991,6 +1289,10 @@ function updateQuotaHeader(section, p, range) {
     <span class="reset-expiry">${quotaEscape(expiryText)}</span>` +
     (extra ? `<span class="reset-extra">${extra}</span>` : '') + '</span>');
   if (count && credit.relaxation) card.title = [card.title, 'Burn alerts relaxed'].filter(Boolean).join(' · ');
+  if (p.reset_inventory) {
+    card.hidden = true;
+    quotaRenderInventory(section, p);
+  }
   const balance = section.querySelector('.credit-balance');
   const parts = quotaBalanceParts(p);
   if (balance) {

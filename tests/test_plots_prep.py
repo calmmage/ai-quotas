@@ -172,11 +172,12 @@ def test_classify_money_after_full_window_is_burn():
 
 
 def test_annotates_reset_skips_5h_session_windows():
+    from ai_quotas.plots import prep
     assert annotates_reset("Claude 5h") is False
     assert annotates_reset("Gemini 5h") is False
-    assert annotates_reset("Claude+GPT 5h") is False
+    assert "agy/week_opus" not in prep.LABELS
+    assert "agy/5h_opus" not in prep.LABELS
     assert annotates_reset("Gemini week") is True
-    assert annotates_reset("Claude+GPT week") is True
     assert annotates_reset("Claude week") is True
     assert annotates_reset("Claude Fable") is False
     assert annotates_reset("Codex week") is True

@@ -29,7 +29,7 @@ def run(db, tmp_path, **kw):
 
 
 def heads(report):
-    return [m.split("\n")[0] for m in report["messages"]]
+    return [alerts.plain(m).split("\n")[0] for m in report["messages"]]
 
 
 @pytest.fixture(autouse=True)
@@ -130,7 +130,7 @@ def test_use_it_before_reset_goes_out_once_per_cycle(tmp_path):
     sent = []
     send = lambda m: sent.append(m) or "sent"
     first = run_alerts(path=db, state_file=state, now=NOW, include_reset_soon=True, sender=send)
-    assert [m.split("\n")[0] for m in sent] == ["use it before reset · Grok"]
+    assert [m.split("\n")[0] for m in sent] == ["<b>use it before reset · Grok</b>"]
     assert first["urgent_message"] == "use it before reset · Grok\n86% left · refresh in 23h"
     # 31 minutes later, a deadline that jittered by seconds: nothing new (23:14 / 23:45).
     later = NOW + timedelta(minutes=31)
@@ -159,8 +159,10 @@ def test_burn_first_line_and_folded_numbers(tmp_path):
             "resets_at": "2026-11-05T08:00:00+00:00", "resets_available": 0}
     logins = {"claude": {"calmmage.shared@gmail.com", "petr.b.lavrov@gmail.com"}}
     text = format_message([item], logins=logins)
-    assert text.split("\n")[:2] == ["burn stop · Claude · calmmage.shared", "27% left · refresh in 4d 8h"]
+    assert text.split("\n")[:2] == ["<b>burn stop · Claude · calmmage.shared</b>", "27% left · refresh in 4d 8h"]
     assert "558% of quota pace" in text.split("<blockquote")[1]
+    scoped = format_message([{**item, "window": "week_fable", "remaining": 0}], logins=logins)
+    assert "Fable" in scoped.splitlines()[0] and "0% left" in scoped.splitlines()[1]
 
 
 @pytest.mark.skipif(not CHECK.is_file(), reason="write:telegram-formatting check.py not installed")
@@ -177,9 +179,11 @@ def test_every_new_shape_passes_the_telegram_check(tmp_path):
     ])
     early(db, "codex", "p@example.test")
     report = run(db, tmp_path, include_reset_soon=True)
-    burn = alerts.format_message([{"kind": "burn", "provider": "claude", "window": "week", "severity": "WARN",
-                                   "remaining": 20.0, "hours_to_reset": 80.0, "pace": "🔴 300% of quota pace",
-                                   "projected_final": 110.0, "resets_at": NOW.isoformat()}])
+    burn_item = {"kind": "burn", "provider": "claude", "window": "week", "severity": "WARN",
+                 "remaining": 20.0, "hours_to_reset": 80.0, "pace": "🔴 300% of quota pace",
+                 "projected_final": 110.0, "resets_at": NOW.isoformat()}
+    burn = alerts.format_message([burn_item])
+    assert check.rich_problems(alerts.alert_card(burn_item, logins={}, tz=NOW.tzinfo), lines=3) == []
     texts = report["messages"] + [burn]
     assert len(texts) == 4
     for text in texts:
@@ -192,15 +196,18 @@ def test_every_new_shape_passes_the_telegram_check(tmp_path):
 def test_each_live_alert_carries_its_plot_and_text_survives_a_photo_failure(tmp_path, monkeypatch):
     db, state = tmp_path / "q.sqlite3", tmp_path / "state.json"
     append_samples(db, spare_rows())
-    photos, texts = [], []
+    photos, cards = [], []
     monkeypatch.setattr(alerts, "send_telegram_photo",
                         lambda png, caption, parse_mode: photos.append((png, caption)) or "error:400")
-    monkeypatch.setattr(alerts, "send_telegram", lambda text, parse_mode=None: texts.append(text) or "sent")
+    monkeypatch.setattr(alerts, "send_card", lambda card, fallback: cards.append((card, fallback)) or "sent")
     monkeypatch.setattr(alerts, "send_urgent", lambda text: "skip")
     report = run_alerts(path=db, state_file=state, now=NOW, include_reset_soon=True)
     assert report["delivery"] == "sent"
     assert len(photos) == 1 and photos[0][0].startswith(b"\x89PNG")
-    assert photos[0][1] == texts[0]  # the plot failed; the same text still went out
+    card, fallback = cards[0]  # the plot failed; the same alert went out as Lev's card
+    assert fallback == photos[0][1]
+    assert card.startswith("<p><b>{clock} use it before reset · Grok</b></p><p>86% left")
+    assert "<details><summary>refresh date</summary>" in card
     log = [json.loads(line) for line in (tmp_path / "alert-log.jsonl").read_text().splitlines()]
     assert [e["head"] for e in log] == ["use it before reset · Grok"]
 
@@ -226,7 +233,7 @@ def test_morning_report_once_a_day_with_plots_and_yesterdays_alerts(tmp_path):
     report = morning.run_morning(path=db, state_file=state, now=NOW, sender=deliver)
     assert report["delivery"] == "sent"
     caption, photos = sent[0]
-    assert caption.split("\n")[:3] == ["morning quotas · Tue 3 Nov", "Codex 86% · Grok 86%", "1 alert since yesterday"]
+    assert caption.split("\n")[:3] == ["<b>morning quotas · Tue 3 Nov</b>", "Codex 86% · Grok 86%", "1 alert since yesterday"]
     assert "use it before reset · Grok" in caption and "too old" not in caption
     assert len(photos) == 2 and all(p.startswith(b"\x89PNG") for p in photos)
     assert morning.run_morning(path=db, state_file=state, now=NOW + timedelta(hours=1),

@@ -11,7 +11,11 @@ def summarize_usage(rows):
     for row in rows:
         service, window = row.get("provider"), row.get("window")
         if service == "model_gateway" and window == "gateway_activity":
-            fields = {k: row[k] for k in ("status", "reason", "activity", "project_keys", "costs", "budget_left") if k in row}
+            fields = {
+                k: row[k]
+                for k in ("status", "reason", "activity", "project_keys", "costs", "budget_left", "key_details", "models")
+                if k in row
+            }
         elif window == "service_usage":
             fields = {k: row[k] for k in ("status", "metrics", "daily", "reason") if k in row}
         elif service == "openrouter" and window == "credits" and row.get("used") is not None:

@@ -6,13 +6,20 @@ import hashlib
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _SQLITE_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
+_SNAPSHOT_SOURCE = "coalesce(json_extract(payload_json, '$.source'), '')"
+_SNAPSHOT_TIME = """julianday(CASE
+    WHEN json_extract(payload_json, '$.quota_source') IN ('codex_rollout', 'orca_cache')
+      OR json_extract(payload_json, '$.individual_cap')
+    THEN CASE WHEN julianday(json_extract(payload_json, '$.observed_at')) IS NOT NULL
+              THEN json_extract(payload_json, '$.observed_at') ELSE ts END
+    ELSE ts END)"""
 
 
 def is_database(path: str | Path) -> bool:
@@ -176,6 +183,30 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
                 ON reset_credits(provider, account);
             """
         )
+    if current < 5:
+        have = {r[1] for r in conn.execute("PRAGMA table_info(spend_turns)")}
+        for column, col_type in (
+            ("account", "TEXT"),
+            ("node", "TEXT"),
+            ("model", "TEXT"),
+            ("uncached_input_tokens", "INTEGER"),
+            ("cache_write_tokens", "INTEGER"),
+            ("cached_tokens", "INTEGER"),
+            ("output_tokens", "INTEGER"),
+            ("api_equiv_usd", "REAL"),
+            ("flagship_equiv_tokens", "INTEGER"),
+        ):
+            if column not in have:
+                conn.execute(f"ALTER TABLE spend_turns ADD COLUMN {column} {col_type}")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS spend_turns_account "
+            "ON spend_turns(provider, account, ts)"
+        )
+    # An additive performance index; the data schema stays compatible with
+    # already-running samplers and dashboards.
+    conn.execute(f"""CREATE INDEX IF NOT EXISTS quota_samples_snapshot
+        ON quota_samples(provider, account, quota_window, status,
+                         {_SNAPSHOT_SOURCE}, {_SNAPSHOT_TIME} DESC, id DESC)""")
     if current < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute(
@@ -239,8 +270,49 @@ def _load_table(path: Path, table: str) -> list[dict[str, Any]]:
     return out
 
 
-def load_samples(path: str | Path) -> list[dict[str, Any]]:
+def load_samples(
+    path: str | Path, *, latest_only: bool = False, since: datetime | None = None,
+) -> list[dict[str, Any]]:
     p = Path(path).expanduser()
+    if since is not None and is_database(p):
+        if not p.is_file():
+            return []
+        # Stored timestamps carry the sampler's offset. Widen the indexed
+        # text bound by a day, then filter by observation time in core.
+        day = datetime.fromtimestamp(since.timestamp() - 86400, timezone.utc).date().isoformat()
+        with closing(sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM quota_samples WHERE ts >= ? ORDER BY ts, id", (day,),
+            ).fetchall()
+        return [json.loads(raw) for (raw,) in rows]
+    if latest_only and is_database(p):
+        if not p.is_file():
+            return []
+        # Keep successes and failures from each sampler separately so the
+        # normal owned-source preference and failure fallback still apply.
+        # Compare observation times, including cached rollout provenance.
+        with closing(sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'quota_samples_snapshot'").fetchone():
+                # Install the additive index once on existing stores, through
+                # the usual schema owner. Following reads remain read-only.
+                with _database(p):
+                    pass
+            found = conn.execute(f"""
+                WITH series AS (
+                    SELECT DISTINCT provider, account, quota_window, status,
+                                    {_SNAPSHOT_SOURCE} AS source
+                    FROM quota_samples
+                )
+                SELECT payload_json FROM quota_samples WHERE id IN (
+                    SELECT (SELECT id FROM quota_samples
+                            WHERE provider IS s.provider AND account IS s.account
+                              AND quota_window IS s.quota_window AND status IS s.status
+                              AND {_SNAPSHOT_SOURCE} = s.source
+                            ORDER BY {_SNAPSHOT_TIME} DESC, id DESC LIMIT 1)
+                    FROM series AS s
+                ) ORDER BY id
+            """).fetchall()
+        return [json.loads(raw) for (raw,) in found]
     return _load_table(p, "quota_samples") if is_database(p) else _load_jsonl(p)
 
 
@@ -280,12 +352,78 @@ def load_spend_columns(path: str | Path) -> list[dict[str, Any]] | None:
     ]
 
 
+def load_spend_enriched(path: str | Path) -> list[dict[str, Any]] | None:
+    """Fast per-turn spend columns including account and API-$ / flagship values."""
+    p = Path(path).expanduser()
+    if not is_database(p):
+        return None
+    if not p.is_file():
+        return []
+    uri = p.resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        try:
+            found = conn.execute(
+                """
+                SELECT ts, provider, account,
+                       COALESCE(model, json_extract(payload_json, '$.model')),
+                       total_tokens,
+                       uncached_input_tokens,
+                       cache_write_tokens,
+                       COALESCE(cached_tokens, json_extract(payload_json, '$.cached_tokens')),
+                       COALESCE(output_tokens, json_extract(payload_json, '$.output_tokens')),
+                       cost_usd, api_equiv_usd, flagship_equiv_tokens,
+                       CASE WHEN uncached_input_tokens IS NULL
+                            THEN json_extract(payload_json, '$.input_tokens') END
+                FROM spend_turns
+                """
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return None
+    finally:
+        conn.close()
+    return [
+        {
+            "ts": r[0],
+            "provider": r[1],
+            "account": r[2],
+            "model": r[3],
+            "total_tokens": r[4],
+            "uncached_input_tokens": r[5],
+            "cache_write_tokens": r[6],
+            "cached_tokens": r[7],
+            "output_tokens": r[8],
+            "cost_usd": r[9],
+            "api_equiv_usd": r[10],
+            "flagship_equiv_tokens": r[11],
+            **({"input_tokens": r[12]} if r[12] is not None else {}),
+        }
+        for r in found
+    ]
+
+
 RESET_CREDITS_JSONL_SUFFIX = ".reset-credits.jsonl"
 
 
 def reset_credits_jsonl_path(samples: Path) -> Path:
     """Legacy JSONL sibling for reset-credit rows (fixtures / --samples)."""
     return samples.with_name(samples.stem + RESET_CREDITS_JSONL_SUFFIX)
+
+
+def account_reset_rows(path: Path, provider: str, account: str, source: str) -> list[dict[str, Any]]:
+    """Read one login's observed inventories without loading its usage history."""
+    if not is_database(path):
+        return [r for r in _load_jsonl(reset_credits_jsonl_path(path))
+                if r.get("provider") == provider and r.get("account") == account and r.get("source") == source]
+    if not path.is_file():
+        return []
+    with _database(path) as conn:
+        rows = conn.execute(
+            "SELECT payload_json FROM reset_credits WHERE provider=? AND account=? "
+            "AND json_extract(payload_json, '$.source')=? ORDER BY id", (provider, account, source),
+        ).fetchall()
+    return [json.loads(row[0]) for row in rows]
 
 
 def load_reset_credits(path: str | Path) -> list[dict[str, Any]]:
@@ -560,25 +698,76 @@ def spend_turn_key(row: dict[str, Any]) -> str:
 
 def _insert_spend(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
     before = conn.total_changes
+    key = spend_turn_key(row)
+    payload = _json(row)
     conn.execute(
         """
         INSERT OR IGNORE INTO spend_turns(
             turn_key, ts, provider, session_id, turn_id, total_tokens,
-            cost_usd, payload_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            cost_usd, account, node, model, uncached_input_tokens,
+            cache_write_tokens, cached_tokens, output_tokens,
+            api_equiv_usd, flagship_equiv_tokens, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
-            spend_turn_key(row),
+            key,
             row.get("ts"),
             row.get("provider"),
             row.get("session_id"),
             row.get("turn_id"),
             row.get("total_tokens"),
             row.get("cost_usd"),
-            _json(row),
+            row.get("account"),
+            row.get("node"),
+            row.get("model"),
+            row.get("uncached_input_tokens"),
+            row.get("cache_write_tokens"),
+            row.get("cached_tokens"),
+            row.get("output_tokens"),
+            row.get("api_equiv_usd"),
+            row.get("flagship_equiv_tokens"),
+            payload,
         ),
     )
-    return conn.total_changes > before
+    if conn.total_changes > before:
+        return True
+    if row.get("api_equiv_usd") is not None or row.get("account") is not None:
+        conn.execute(
+            """
+            UPDATE spend_turns SET
+                total_tokens = COALESCE(?, total_tokens),
+                cost_usd = COALESCE(?, cost_usd),
+                account = COALESCE(?, account),
+                node = COALESCE(?, node),
+                model = COALESCE(?, model),
+                uncached_input_tokens = COALESCE(?, uncached_input_tokens),
+                cache_write_tokens = COALESCE(?, cache_write_tokens),
+                cached_tokens = COALESCE(?, cached_tokens),
+                output_tokens = COALESCE(?, output_tokens),
+                api_equiv_usd = COALESCE(?, api_equiv_usd),
+                flagship_equiv_tokens = COALESCE(?, flagship_equiv_tokens),
+                payload_json = ?
+            WHERE turn_key = ?
+              AND (api_equiv_usd IS NULL OR (account IS NULL AND ? IS NOT NULL))
+            """,
+            (
+                row.get("total_tokens"),
+                row.get("cost_usd"),
+                row.get("account"),
+                row.get("node"),
+                row.get("model"),
+                row.get("uncached_input_tokens"),
+                row.get("cache_write_tokens"),
+                row.get("cached_tokens"),
+                row.get("output_tokens"),
+                row.get("api_equiv_usd"),
+                row.get("flagship_equiv_tokens"),
+                payload,
+                key,
+                row.get("account"),
+            ),
+        )
+    return False
 
 
 def append_spend(path: str | Path, rows: Iterable[dict[str, Any]]) -> int:
@@ -611,37 +800,52 @@ def load_harvest_cursor(path: str | Path) -> dict[str, Any]:
         return {"files": {}}
     with _database(p) as conn:
         rows = conn.execute(
-            "SELECT path, mtime_ns, size, n_new FROM harvest_files"
+            "SELECT path, mtime_ns, size, n_new, updated_at FROM harvest_files"
         ).fetchall()
         updated = conn.execute(
             "SELECT value FROM app_metadata WHERE key = 'harvest_updated_at'"
         ).fetchone()
+        pver = conn.execute(
+            "SELECT value FROM app_metadata WHERE key = 'harvest_parser_version'"
+        ).fetchone()
+    files_map: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        entry: dict[str, Any] = {
+            "mtime_ns": int(row["mtime_ns"]),
+            "size": int(row["size"]),
+            "n_new": int(row["n_new"]),
+        }
+        upd = str(row["updated_at"] or "")
+        if "|pv=" in upd:
+            entry["pv"] = upd.rsplit("|pv=", 1)[1]
+        files_map[str(row["path"])] = entry
     return {
-        "files": {
-            str(row["path"]): {
-                "mtime_ns": int(row["mtime_ns"]),
-                "size": int(row["size"]),
-                "n_new": int(row["n_new"]),
-            }
-            for row in rows
-        },
+        "files": files_map,
         "updated_at": str(updated[0]) if updated else None,
+        "parser_version": str(pver[0]) if pver else None,
         "dest": str(p),
     }
 
 
 def save_harvest_cursor(path: str | Path, cursor: dict[str, Any]) -> None:
     p = Path(path).expanduser()
+    dirty = cursor.pop("_dirty_paths", None)
     if not is_database(p):
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(p.suffix + ".tmp")
         tmp.write_text(json.dumps(cursor, ensure_ascii=False) + "\n", encoding="utf-8")
         tmp.replace(p)
         return
+    files = cursor.get("files") or {}
+    keys = [k for k in dirty if k in files] if dirty is not None else list(files.keys())
+    base_updated = str(cursor.get("updated_at") or "")
     with _database(p) as conn:
-        for source, raw in (cursor.get("files") or {}).items():
+        for source in keys:
+            raw = files.get(source)
             if not isinstance(raw, dict):
                 continue
+            pv = raw.get("pv")
+            row_updated = f"{base_updated}|pv={pv}" if pv else (cursor.get("updated_at"))
             conn.execute(
                 """
                 INSERT INTO harvest_files(path, mtime_ns, size, n_new, updated_at)
@@ -657,13 +861,18 @@ def save_harvest_cursor(path: str | Path, cursor: dict[str, Any]) -> None:
                     int(raw.get("mtime_ns") or 0),
                     int(raw.get("size") or 0),
                     int(raw.get("n_new") or 0),
-                    cursor.get("updated_at"),
+                    row_updated,
                 ),
             )
         if cursor.get("updated_at"):
             conn.execute(
                 "INSERT OR REPLACE INTO app_metadata(key, value) VALUES (?, ?)",
                 ("harvest_updated_at", str(cursor["updated_at"])),
+            )
+        if cursor.get("parser_version"):
+            conn.execute(
+                "INSERT OR REPLACE INTO app_metadata(key, value) VALUES (?, ?)",
+                ("harvest_parser_version", str(cursor["parser_version"])),
             )
 
 

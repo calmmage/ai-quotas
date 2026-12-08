@@ -1,0 +1,18 @@
+.availability-body { padding:6px 12px 12px; font-variant-numeric:tabular-nums; overflow:auto; }
+.availability-grid,.availability-mini { display:grid; gap:8px; }
+.availability-grid { grid-template-columns:repeat(auto-fit,minmax(100px,1fr)); max-width:460px; }
+.availability-account { min-width:0; }
+.availability-well { display:flex; aspect-ratio:1; overflow:hidden; border:1px solid #8884; border-radius:6px; background:#828ba111; }
+.availability-bar { min-width:0; flex:1 1 0; position:relative; display:grid; place-items:center; text-align:center; }
+.availability-bar + .availability-bar { border-left:1px solid #8885; }
+.availability-bar i { position:absolute; bottom:0; width:100%; height:var(--fill); background:var(--ink); opacity:.48; }
+.availability-bar div { position:relative; display:grid; gap:2px; line-height:1.1; }
+.availability-bar strong { font-size:13px; }
+.availability-bar:not(:only-child) strong { font-size:12px; }
+.availability-name,.availability-bar small,.availability-bar span { font-size:10px; }
+.availability-name { margin-top:3px; line-height:1.15; overflow-wrap:anywhere; }
+.availability-body h3 { font-size:11px; font-weight:600; margin:12px 0 5px; }
+.availability-mini { grid-template-columns:repeat(auto-fit,minmax(35px,1fr)); gap:3px; }
+.availability-mini .availability-well { aspect-ratio:auto; height:38px; border-radius:3px; }
+.availability-mini .availability-bar strong { font-size:10px; }
+.availability-mini .availability-bar span { font-size:9px; }

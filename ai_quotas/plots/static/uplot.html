@@ -6,7 +6,7 @@ __VIEW_MODE_JS__
 <meta name="color-scheme" content="dark">
 <!-- static shell: data lives in ../panels.json (fetched, then refreshed in place) -->
 <link rel="icon" href="data:,">
-<link rel="preload" href="../__PANELS_NAME__" as="fetch" crossorigin>
+<link rel="preload" href="../__PANELS_NAME__.gz" as="fetch" crossorigin>
 <link rel="stylesheet" href="../vendor/uPlot.min.css">
 <script defer src="../vendor/uPlot.iife.min.js"></script>
 <style>
@@ -24,8 +24,8 @@ header.top {
 header.top .title-block { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 14px; }
 header.top .title-block > * { margin:0; }
 header.top h1 { font-size:16px; margin:0; font-weight:650; color:#eee; }
-header.top .info { display:inline-block; width:14px; height:14px; line-height:14px; margin-left:6px; border:1px solid #444a56; border-radius:50%; color:#8a8f98; font-size:10px; font-weight:600; text-align:center; vertical-align:2px; cursor:help; }
-header.top .info:hover, header.top .info:focus { color:#eee; border-color:#8a8f98; }
+header.top .info { display:inline-block; width:14px; height:14px; line-height:14px; margin-left:6px; border:1px solid #444a56; border-radius:50%; color:#8a8f98; font-size:10px; font-weight:600; text-align:center; vertical-align:2px; cursor:pointer; transition:color .12s ease-out, border-color .12s ease-out, background-color .12s ease-out; }
+header.top .info:hover, header.top .info:focus { color:#eee; border-color:#8a8f98; background:rgba(255,255,255,.06); }
 header.top .live { color:#8a8f98; }
 .controls { display:flex; align-items:center; gap:8px; font-size:13px; }
 .controls .range-controls { display:inline-flex; align-items:center; gap:8px; }
@@ -33,10 +33,22 @@ header.top .live { color:#8a8f98; }
 .controls .range-note { color:#6a7080; font-size:12px; font-weight:400; }
 .controls label { color:#8a8f98; }
 .controls button {
-  min-width:2.2rem; height:2rem; border:1px solid #333843; background:#1a1e27; color:#e8e8e8;
-  border-radius:6px; cursor:pointer; font:inherit; font-weight:600;
+  display:inline-flex; align-items:center; justify-content:center;
+  min-width:2rem; height:1.75rem; padding:0 8px; border:1px solid #333843; background:#1a1e27; color:#e8e8e8;
+  border-radius:6px; cursor:pointer; font:inherit; font-weight:600; line-height:1.2; white-space:nowrap;
 }
-.controls button.active { background:#e8e8e8; color:#111; border-color:#e8e8e8; }
+.controls button { transition:border-color .1s ease-out, background-color .1s ease-out, transform .1s ease-out; }
+@media (hover:hover) {
+  .controls button:not(.active):not(:disabled):hover { border-color:#6a7080; background:#232836; }
+  .controls select:hover { border-color:#6a7080; background:#232836; }
+}
+.controls select { transition:border-color .12s ease-out; }
+.controls button:not(:disabled):active { transform:scale(.97); }
+.controls button:disabled { cursor:progress; opacity:.65; }
+.controls button.active { background:#2b354b; color:#eef2fa; border-color:#7289bd; }
+@media (hover:hover) {
+  .controls button.active:not(:disabled):hover { background:#35425c; border-color:#8fa6da; }
+}
 .controls a.nav {
   display:inline-flex; align-items:center; height:2rem; padding:0 10px;
   border:1px solid #333843; background:#1a1e27; color:#e8e8e8; border-radius:6px;
@@ -49,6 +61,10 @@ header.top .live { color:#8a8f98; }
 .panel {
   background:#151821; border:1px solid #22262e; border-radius:10px; overflow:hidden;
   display:flex; flex-direction:column; min-width:0;
+  transition:border-color .12s ease-out;
+}
+@media (hover:hover) {
+  .panel:hover { border-color:#343c4e; }
 }
 .panel .phead { padding:10px 12px 4px; }
 .panel h2 { font-size:13px; margin:0 0 2px; font-weight:650; color:#eee; }
@@ -64,10 +80,16 @@ header.top .live { color:#8a8f98; }
 .chart > .uplot { position:absolute; left:6px; top:0; margin:0; }
 .u-legend { display:none !important; }
 .quota-tip {
-  position:absolute; pointer-events:none; display:none; z-index:8;
-  background:rgba(18,22,30,0.94); border:1px solid #3a4150; border-radius:6px;
+  position:absolute; pointer-events:none; z-index:8;
+  opacity:0; visibility:hidden; transform:scale(.97); transform-origin:top left;
+  transition:opacity .09s ease-out, transform .09s ease-out, visibility .09s ease-out;
+  background:rgba(18,22,30,0.95); border:1px solid #3a4150; border-radius:6px;
   padding:6px 8px; font-size:12px; color:#e8e8e8; white-space:nowrap;
   box-shadow:0 4px 16px rgba(0,0,0,0.4);
+}
+.quota-tip.open {
+  opacity:1; visibility:visible; transform:scale(1);
+  transition:opacity .15s ease-out, transform .15s ease-out, visibility .15s ease-out;
 }
 .quota-tip .t { color:#8a8f98; margin-bottom:3px; }
 .quota-tip .row { display:flex; align-items:center; gap:6px; }
@@ -90,6 +112,9 @@ __PANEL_HEADER_CSS__
 __RANGE_NAV_CSS__
 __LAYOUT_CSS__
 __NAVIGATION_CSS__
+__AVAILABILITY_CSS__
+__SANITY_ALERTS_CSS__
+__SUBSCRIPTIONS_TAB_CSS__
 </style></head><body>
 <header class="top">
   <div class="title-block">
@@ -101,46 +126,45 @@ __NAVIGATION_CSS__
   <div class="controls">
     <span class="range-controls" hidden>
     <label>range</label>
-    <button type="button" data-span="7" class="active">1w</button>
-    <button type="button" data-span="30">1m</button>
-    <button type="button" data-span="90">1q</button>
-    <button type="button" data-span="0">all</button>
+    <button type="button" data-span="7" class="active" title="Show last 7 days">1w</button>
+    <button type="button" data-span="30" title="Show last 30 days">1m</button>
+    <button type="button" data-span="90" title="Show last 90 days">1q</button>
+    <button type="button" data-span="0" title="Show full history">all</button>
     <span class="range-note" title="Drag the window below to pan; drag its handles to zoom." hidden>window below · handles zoom</span>
     </span>
+    <button type="button" data-refresh-resets title="Refresh Claude &amp; Codex reset info">Refresh reset info</button>
     <button type="button" data-session-toggle aria-pressed="false" title="5-hour readings are always collected. Show them as dim lines.">Show 5h quotas</button>
     <details class="layout-controls">
-      <summary>Layout</summary>
+      <summary title="Plot height, columns, width, token overlay · drag a plot header to reorder">Layout</summary>
       <div class="layout-options">
         <div><label class="size-label" for="layout-height">Plot height <output data-layout-height-output>Fit</output></label>
-          <input id="layout-height" data-layout-height type="range" min="120" max="900" step="10" value="300">
-          <label class="auto-height"><input type="checkbox" data-layout-auto checked>Fit plots to screen</label>
+          <input id="layout-height" data-layout-height type="range" min="120" max="900" step="10" value="300" title="Manual plot height in pixels">
+          <label class="auto-height" title="Auto-size rows so plots fit neatly on screen"><input type="checkbox" data-layout-auto checked title="Auto-size rows so plots fit neatly on screen">Fit plots to screen</label>
         </div>
         <fieldset><legend>Plots per row</legend><div class="column-options">
-          <button type="button" data-cols="1">1</button>
-          <button type="button" data-cols="2" class="active">2</button>
-          <button type="button" data-cols="3">3</button>
-          <button type="button" data-cols="4">4</button>
+          <button type="button" data-cols="1" title="1 plot per row">1</button>
+          <button type="button" data-cols="2" class="active" title="2 plots per row">2</button>
+          <button type="button" data-cols="3" title="3 plots per row">3</button>
+          <button type="button" data-cols="4" title="4 plots per row">4</button>
         </div></fieldset>
-        <p class="layout-hint">Drag a plot by its header to reorder.</p>
         <div><label class="size-label" for="layout-width">Dashboard width <output data-layout-width-output>100%</output></label>
-          <input id="layout-width" data-layout-width type="range" min="50" max="100" step="5" value="100">
+          <input id="layout-width" data-layout-width type="range" min="50" max="100" step="5" value="100" title="Horizontal width of the plot grid">
         </div>
         <div><label class="size-label" for="layout-tokens">Token activity</label>
-          <select id="layout-tokens" data-layout-tokens>
+          <select id="layout-tokens" data-layout-tokens title="Recorded tokens per calendar day (relative to busiest visible day, including cached tokens)">
             <option value="hidden">Hidden</option><option value="background">Behind plot</option><option value="strip">Separate strip</option>
           </select>
-          <p class="token-help">Recorded tokens per calendar day, including cached tokens when reported. Height is relative to the busiest visible day, separate from quota %. Missing activity does not prove zero usage.</p>
         </div>
-        <button type="button" data-layout-reset>Reset layout</button>
+        <button type="button" data-layout-reset title="Restore default height, columns, width and order">Reset layout</button>
       </div>
     </details>
     <label>mode</label>
-    <button type="button" data-theme="day">day</button>
-    <button type="button" data-theme="night">night</button>
+    <button type="button" data-theme="day" title="Light theme (Plotly)">day</button>
+    <button type="button" data-theme="night" title="Dark theme (uPlot)">night</button>
   </div>
 </header>
 <div id="grid"></div>
-<details id="provider-setup" class="provider-setup" hidden><summary>Add providers</summary><div id="setup-grid"></div></details>
+<details id="provider-setup" class="provider-setup" hidden><summary title="Show setup instructions for unconfigured providers">Add providers</summary><div id="setup-grid"></div></details>
 <div id="empty" class="empty-state" hidden></div>
 <aside id="range-nav" class="range-nav night" hidden></aside>
 <script>
@@ -164,7 +188,8 @@ function hoverExtra(s, y, t) {
   const share = typeof s.share === 'number' ? s.share : 1;
   const shown = usd ? y / 100 * usd * share : 0;
   if (Math.abs(shown) >= 0.5) bits.push(`~$${shown.toFixed(0)}`);
-  if (s.tokens_per_pct) bits.push(fmtTok(y * s.tokens_per_pct));
+  const tokTxt = typeof quotaHoverTokenText === 'function' ? quotaHoverTokenText(s, y) : (s.tokens_per_pct ? fmtTok(y * s.tokens_per_pct) : '');
+  if (tokTxt) bits.push(tokTxt);
   return bits.length ? ' · ' + bits.join(' · ') : '';
 }
 function parseHex(hex) {
@@ -366,6 +391,65 @@ function makeDraws(chart) {
     }));
     ctx.setLineDash([]); ctx.globalAlpha = 1; ctx.restore();
   }
+  function drawDeadZone(u){
+    const dz = quotaDeadZone(chart.panel);
+    if (!dz) return;
+    const xmin = u.scales.x.min, xmax = u.scales.x.max;
+    if (dz.end <= xmin || dz.start >= xmax) return;
+    const ctx = u.ctx, {left, top, width, height} = u.bbox;
+    const dpr = u.pxRatio || window.devicePixelRatio || 1;
+    const xStart = u.valToPos(dz.start, 'x', true);
+    const xEnd = u.valToPos(dz.end, 'x', true);
+    const bx0 = Math.max(left, xStart);
+    const bx1 = Math.min(left + width, xEnd);
+    if (!(bx1 > bx0)) return;
+    // Red tint + diagonal hatching across the full plot height from last sample to now.
+    ctx.save();
+    ctx.beginPath(); ctx.rect(bx0, top, bx1 - bx0, height); ctx.clip();
+    ctx.fillStyle = 'rgba(235, 64, 72, 0.16)';
+    ctx.fillRect(bx0, top, bx1 - bx0, height);
+    ctx.strokeStyle = 'rgba(244, 82, 92, 0.48)';
+    ctx.lineWidth = 1.5 * dpr;
+    const step = 14 * dpr;
+    for (let x = bx0 - height; x < bx1; x += step) {
+      ctx.beginPath(); ctx.moveTo(x, top + height); ctx.lineTo(x + height, top); ctx.stroke();
+    }
+    ctx.restore();
+    // Crisp side vertical borders at last sample (left) and now (right).
+    ctx.save();
+    ctx.beginPath(); ctx.rect(left, top, width, height); ctx.clip();
+    ctx.strokeStyle = 'rgba(255, 92, 102, 0.92)';
+    ctx.lineWidth = 2 * dpr;
+    if (xStart >= left - 1 && xStart <= left + width + 1) {
+      const lx = Math.max(left + dpr, Math.min(left + width - dpr, xStart));
+      ctx.beginPath(); ctx.moveTo(lx, top); ctx.lineTo(lx, top + height); ctx.stroke();
+    }
+    if (xEnd >= left - 1 && xEnd <= left + width + 1) {
+      const rx = Math.max(left + dpr, Math.min(left + width - dpr, xEnd));
+      ctx.beginPath(); ctx.moveTo(rx, top); ctx.lineTo(rx, top + height); ctx.stroke();
+    }
+    if ((bx1 - bx0) / dpr >= 96) {
+      const label = 'Signed out · no data';
+      ctx.font = `600 ${Math.round(11 * dpr)}px system-ui`;
+      const padX = 7 * dpr, padY = 3 * dpr, boxH = 14 * dpr + padY * 2;
+      const boxW = ctx.measureText(label).width + padX * 2;
+      if (boxW + 10 * dpr <= bx1 - bx0) {
+        const lx = bx0 + (bx1 - bx0 - boxW) / 2;
+        const ly = top + 8 * dpr;
+        ctx.fillStyle = 'rgba(130, 18, 28, 0.86)';
+        ctx.strokeStyle = 'rgba(255, 92, 102, 0.92)';
+        ctx.lineWidth = 1 * dpr;
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(lx, ly, boxW, boxH, 6 * dpr);
+        else ctx.rect(lx, ly, boxW, boxH);
+        ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#ffd5d8';
+        ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+        ctx.fillText(label, lx + padX, ly + boxH / 2);
+      }
+    }
+    ctx.restore();
+  }
   function drawResets(u){
     const resets = resetsOf(chart.panel);
     const ctx=u.ctx, {left,top,width,height}=u.bbox, yb=top+height;
@@ -384,6 +468,9 @@ function makeDraws(chart) {
       xOf: r => u.valToPos(r.t, 'x', true),
       widthOf: r => ctx.measureText(r.pill || 'Plan change').width + 14 * DPR,
     });
+    const placed = [];
+    const collides = (x0, y0, x1, y1) => placed.some(b =>
+      x0 < b.x1 + 3*DPR && x1 + 3*DPR > b.x0 && y0 < b.y1 + 2*DPR && y1 + 2*DPR > b.y0);
     shown.forEach((r,idx) => {
       const x=u.valToPos(r.t,'x',true);
       if (x < left || x > left+width) return;
@@ -397,33 +484,47 @@ function makeDraws(chart) {
       ctx.setLineDash([]); ctx.globalAlpha=1;
       const padX=7*DPR, padY=3*DPR, rowH=22*DPR, boxH=14*DPR+padY*2;
       const boxW=ctx.measureText(r.pill).width+padX*2;
-      const boxTop=r.stack_bounds?Math.max(layerTop,layerBottom-6*DPR-boxH):yb-6*DPR-(idx%3)*rowH-boxH;
+      let boxTop=r.stack_bounds?Math.max(layerTop,layerBottom-6*DPR-boxH):yb-6*DPR-(idx%3)*rowH-boxH;
       // flip the box to the left of the marker rather than let it run off
       let bx=x+4*DPR;
       if (bx+boxW > left+width) bx=x-4*DPR-boxW;
-      const radius=7*DPR;
-      ctx.fillStyle=r.face; ctx.strokeStyle=r.edge; ctx.lineWidth=1*DPR;
-      ctx.beginPath();
-      if (ctx.roundRect) ctx.roundRect(bx, boxTop, boxW, boxH, radius);
-      else ctx.rect(bx, boxTop, boxW, boxH);
-      ctx.fill(); ctx.stroke();
-      ctx.fillStyle=r.edge; ctx.textAlign='left'; ctx.textBaseline='middle';
-      ctx.fillText(r.pill, bx+padX, boxTop+boxH/2);
+      // Stack colliding pills upward so labels never smash over each other.
+      while (boxTop >= top + 2*DPR && collides(bx, boxTop, bx + boxW, boxTop + boxH)) {
+        boxTop -= (boxH + 3*DPR);
+      }
+      const fits = boxTop >= top + 2*DPR && !collides(bx, boxTop, bx + boxW, boxTop + boxH);
+      if (fits) {
+        const radius=7*DPR;
+        ctx.fillStyle=r.face; ctx.strokeStyle=r.edge; ctx.lineWidth=1*DPR;
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(bx, boxTop, boxW, boxH, radius);
+        else ctx.rect(bx, boxTop, boxW, boxH);
+        ctx.fill(); ctx.stroke();
+        ctx.fillStyle=r.edge; ctx.textAlign='left'; ctx.textBaseline='middle';
+        ctx.fillText(r.pill, bx+padX, boxTop+boxH/2);
+        placed.push({x0: bx, y0: boxTop, x1: bx + boxW, y1: boxTop + boxH});
+      }
       ctx.restore();
       // bbox is canvas px; cursor.left/top are CSS px relative to the plot.
       // Hitting bx/DPR without subtracting left/top shifted the box into the
       // y-axis, so only the 8px line fallback fired (Petr: cover the green text).
       const pad = 6;
-      hits.push({
+      hits.push(fits ? {
         t: r.t, pill: r.pill, tooltip: r.tooltip,
         x0: (bx - left) / DPR - pad,
         y0: (boxTop - top) / DPR - pad,
         x1: (bx + boxW - left) / DPR + pad,
         y1: (boxTop + boxH - top) / DPR + pad,
+      } : {
+        t: r.t, pill: r.pill, tooltip: r.tooltip,
+        x0: (x - left) / DPR - 8,
+        y0: (layerTop - top) / DPR,
+        x1: (x - left) / DPR + 8,
+        y1: (layerBottom - top) / DPR,
       });
     });
   }
-  return { drawTokens, drawLatest, drawGrid, drawBurnTicks, drawBudget, drawInferred, drawResets, hits };
+  return { drawTokens, drawLatest, drawGrid, drawBurnTicks, drawBudget, drawInferred, drawDeadZone, drawResets, hits };
 }
 
 function alignData(seriesData) {
@@ -546,7 +647,7 @@ function makePlot(chart, width, height) {
     ],
     scales: { y: { range: [-2, 102] } },
     hooks: {
-      drawClear: [draws.drawTokens, draws.drawGrid, draws.drawBurnTicks, draws.drawBudget, draws.drawInferred],
+      drawClear: [draws.drawTokens, draws.drawGrid, draws.drawBurnTicks, draws.drawBudget, draws.drawInferred, draws.drawDeadZone],
       draw: [draws.drawLatest, draws.drawResets],
       setScale: [(u, key) => {
         if (key !== 'x' || applyingSpan) return;
@@ -581,18 +682,22 @@ function makePlot(chart, width, height) {
           ? quotaTokenDays(chart.panel, ...axisMinMax()).find(d => {
               const t = u.posToVal(cl, 'x'); return t >= d.t && t < d.end;
             }) : null;
-        if ((idx == null || idx < 0) && !hit && !tokenDay) {
-          tip.style.display = 'none';
+        const dz = quotaDeadZone(chart.panel);
+        const cursorT = cl != null && cl >= 0 ? u.posToVal(cl, 'x') : null;
+        const inDeadZone = !!(dz && cursorT != null && cursorT >= dz.start && cursorT <= dz.end);
+        if ((idx == null || idx < 0) && !hit && !tokenDay && !inDeadZone) {
+          tip.classList.remove('open');
           return;
         }
-        if(chart.panel.stacked&&!wrap.matches(':hover')){tip.style.display='none';return;}
-        const t = hit ? hit.t : tokenDay ? u.posToVal(cl, 'x') : u.data[0][idx];
+        if(chart.panel.stacked&&!wrap.matches(':hover')){tip.classList.remove('open');return;}
+        const t = hit ? hit.t : inDeadZone ? cursorT : tokenDay ? cursorT : u.data[0][idx];
         const rows = [];
+        if (inDeadZone) rows.push(`<div class="mark"><b>No data · signed out</b> · ${esc(dz.reason)} · last sample ${fmtWhen(dz.start)}</div>`);
         if (tokenDay) rows.push(`<div class="row">${esc(tokenDay.date)} · ${(tokenDay.tokens || 0).toLocaleString()} recorded tokens</div>`);
         if (hit) {
           rows.push(`<div class="mark"><b>${esc(hit.pill)}</b> · ${esc(hit.tooltip).replace(/\n/g, '<br>')}</div>`);
         }
-        if (idx != null && idx >= 0) {
+        if (idx != null && idx >= 0 && !inDeadZone) {
           for (let i = 0; i < seriesData.length; i++) {
             if (isDim(seriesData[i]) && !layout.sessions()) continue;
             if (chart.panel.stacked && i===0) continue;
@@ -607,11 +712,11 @@ function makePlot(chart, width, height) {
           }
         }
         if (!rows.length) {
-          tip.style.display = 'none';
+          tip.classList.remove('open');
           return;
         }
         tip.innerHTML = `<div class="t">${fmtWhen(t)}</div>${rows.join('')}`;
-        tip.style.display = 'block';
+        tip.classList.add('open');
         const left = u.cursor.left || 0;
         const top = u.cursor.top || 0;
         const tw = tip.offsetWidth || 160;
@@ -662,7 +767,7 @@ function setCols(cols, persist) {
     return;
   }
   const want = preferredCols();
-  const count = charts.filter(c => c.kind !== 'setup').length;
+  const count = charts.filter(c => c.kind !== 'setup').length + Number(!!grid.querySelector('.availability-panel'));
   const applied = layout.columns(Math.max(1, count || want), grid.clientWidth || window.innerWidth);
   document.documentElement.style.setProperty('--cols', String(applied));
   layout.size(grid, count, applied, autoChartHeight(applied));
@@ -716,7 +821,7 @@ function fillSetup(c, p) {
     <h2>${esc(p.vendor)}</h2>
     <p class="setup-status">${esc(setup.status || 'This vendor is not configured')}</p>
     <p class="setup-copy">${esc(setup.body || 'Sign in, then collect a sample to plot remaining percent.')}</p>
-    <button type="button" class="setup-action">Set it up</button>
+    <button type="button" class="setup-action" title="Configure credentials for this vendor">Set it up</button>
   </div>`;
   if (c.head.innerHTML !== html) c.head.innerHTML = html;
   const btn = c.head.querySelector('.setup-action');
@@ -727,7 +832,7 @@ function fillPanel(c, p) {
   c.panel = p;
   // header markup only changes when the subscription state does; keeping it
   // preserves an open <details> across refreshes
-  const headSig = [p.vendor, quotaDisplayTitle(p), quotaAccountUsername(p), p.subscription.provider, p.subscription.monthly_usd == null, p.subscription.basis, p.google_pools?.join()].join('|');
+  const headSig = [p.vendor, quotaDisplayTitle(p), quotaAccountUsername(p), p.subscription.provider, p.subscription.monthly_usd == null, p.subscription.basis, p.google_pools?.join(),p.reset_inventory?.account,(p.sanity_alerts||[]).length].join('|');
   if (c.headSig !== headSig) { c.head.innerHTML = quotaHeader(p); bindQuotaPopovers(c.head); c.headSig = headSig; }
   const legendHtml = p.series.filter(s => !isDim(s) || layout.sessions()).map(s =>
     `<span${isDim(s) ? ' class="dim"' : ''}><i style="background:${s.color}"></i>${esc(quotaSeriesLegend(p, s.label))}</span>`).join('') +
@@ -804,6 +909,7 @@ function render(data) {
   if (typeof uPlot === 'undefined') { showError('chart library did not load'); return; }
   window._quotaRawData = data;
   quotaNavigationUpdate(data);
+  renderAvailability(grid, data.panels);
   data = {...data, panels:quotaScalePanels(quotaStackedPanels(data), data.panels)};
   window._quotaPanels = data.panels;
   const visible = syncVisible(data.panels);
@@ -875,6 +981,11 @@ function boot() {
 }
 __STACKED_JS__
 __SCALED_JS__
+__SMALL_PLANS_JS__
+__SUBSCRIPTIONS_TAB_JS__
 __NAVIGATION_JS__
+__HOME_TILES_JS__
+__AVAILABILITY_JS__
+__SANITY_ALERTS_JS__
 boot();
 </script></body></html>

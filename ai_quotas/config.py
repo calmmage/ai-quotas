@@ -29,7 +29,11 @@ only use env vars keep working unchanged. Precedence: env > file > default.
     "me@example.com" = "Google AI Pro"
 
     [account_labels]          # short names on plots (win over AI_QUOTAS_ACCOUNT_LABELS_JSON)
+    [dash]                    # live_url = the live dashboard a saved copy's Refresh opens
     "me@example.com" = "main"
+
+    [pick_never.codex]        # logins `pick` never answers, with the reason shown
+    "me@work.com" = "team workspace seat, not my subscription"
 
     [healthchecks]
     slug_prefix = "ai-quotas-"   # per-login check: ai-quotas-claude-work
@@ -181,8 +185,8 @@ def google_ai_billing(account: str | None) -> dict | None:
     record = section("google_ai_billing").get(account.lower())
     if not isinstance(record, dict):
         return None
-    result = {key: value for key in ("description", "as_of", "plan")
-              if (value := _text(record.get(key)))}
+    result: dict[str, Any] = {key: value for key in ("description", "as_of", "plan")
+                              if (value := _text(record.get(key)))}
     expiry = record.get("valid_before")
     if isinstance(expiry, date):
         expiry = expiry.isoformat()
@@ -191,16 +195,64 @@ def google_ai_billing(account: str | None) -> dict | None:
             result["valid_before"] = date.fromisoformat(expiry).isoformat()
         except (ValueError, TypeError):
             return result or None
+    for key in ("amount", "usd_rate", "currency", "period"):
+        if key in record:
+            result[key] = record[key]
     price = record.get("monthly_usd")
     if type(price) in (int, float) and math.isfinite(price) and price >= 0:
         result["monthly_usd"] = price
+    if record.get("cancelled") is True:
+        result["cancelled"] = True
     return result or None
+
+
+def cancelled_accounts() -> dict[str, set[str]]:
+    """Logins whose subscription/tracking is retired: ``{"agy": {"old@example.com"}}``."""
+    out: dict[str, set[str]] = {}
+    for provider, rows in section("cancelled_accounts").items():
+        if isinstance(provider, str) and isinstance(rows, dict):
+            found = {k.strip().lower() for k, raw in rows.items() if isinstance(k, str) and raw}
+            if found:
+                out[provider.strip().lower()] = found
+    for account, record in section("google_ai_billing").items():
+        if isinstance(account, str) and isinstance(record, dict) and record.get("cancelled") is True:
+            out.setdefault("agy", set()).add(account.strip().lower())
+    return out
+
+
+def is_cancelled_account(provider: str, account: str | None) -> bool:
+    """True when ``(provider, account)`` is marked cancelled in config."""
+    if not account:
+        return False
+    return account.strip().lower() in cancelled_accounts().get(str(provider or "").strip().lower(), set())
 
 
 def account_labels() -> dict[str, str]:
     """Display names by login (lowercase): ``{"me@example.com": "main"}``."""
     return {k.strip().lower(): v for k, raw in section("account_labels").items()
             if isinstance(k, str) and (v := _text(raw))}
+
+
+
+def live_url() -> str | None:
+    """Live dashboard URL (``AI_QUOTAS_LIVE_URL`` or ``[dash] live_url``): where a saved copy rechecks."""
+    raw = _env("AI_QUOTAS_LIVE_URL") or _text(section("dash").get("live_url"))
+    return raw if raw and raw.startswith(("https://", "http://")) else None
+
+def pick_never() -> dict[str, dict[str, str]]:
+    """Logins ``pick`` never answers: ``{"codex": {"me@work.com": "why"}}`` from ``[pick_never.<provider>]``.
+
+    Petr, 29 Nov 2026: "WHY THE FUCK DID CODEX RAN ON WORK ACCOUNT? i literally have
+    no chatgpt subscription on work account". A login can report quota windows
+    (a team workspace seat) and still not be his to spend.
+    """
+    out: dict[str, dict[str, str]] = {}
+    for provider, rows in section("pick_never").items():
+        if isinstance(provider, str) and isinstance(rows, dict):
+            found = {k.strip().lower(): v for k, raw in rows.items() if isinstance(k, str) and (v := _text(raw))}
+            if found:
+                out[provider.strip().lower()] = found
+    return out
 
 
 _DURATION = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)

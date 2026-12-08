@@ -13,6 +13,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
@@ -25,7 +26,7 @@ from ai_quotas.boosts import boost_badge, boost_states
 from ai_quotas.paths import samples_path
 from ai_quotas.storage import load_boosts
 from ai_quotas.storage import load_reset_credits
-from ai_quotas import config, subscriptions, api_tracking
+from ai_quotas import config, subscriptions, api_tracking, billing_audit, cost_sanity, live_subscriptions, subscription_history
 from ai_quotas.notify import env_or_dotenv
 from ai_quotas.reset_credits import latest_probe, summarize, usable_credits, burn_relaxation
 from ai_quotas.plots.prep import (
@@ -47,6 +48,7 @@ from ai_quotas.plots.prep import (
     annotate_reset_tokens,
     annotates_reset,
     budget_line,
+    calibrate_panel_tokens,
     inferred_history,
     color_map,
     cumulative_burn,
@@ -107,8 +109,14 @@ LAYOUT_CSS = _static("layout.css")
 VIEW_MODE_JS = _static("view_mode.js")
 STACKED_JS = _static("stacked.js")
 SCALED_JS = _static("scaled.js")
+SMALL_PLANS_JS = _static("small_plans.js")
 NAVIGATION_JS = _static("navigation.js")
+HOME_TILES_JS = _static("home_tiles.js")
 NAVIGATION_CSS = _static("navigation.css")
+SANITY_ALERTS_JS = _static("sanity_alerts.js")
+SANITY_ALERTS_CSS = _static("sanity_alerts.css")
+SUBSCRIPTIONS_TAB_JS = _static("subscriptions_tab.js")
+SUBSCRIPTIONS_TAB_CSS = _static("subscriptions_tab.css")
 
 # The engine pages are static shells: byte-identical across regenerations so a
 # browser keeps them (and the local chart libraries) cached and only re-fetches
@@ -118,7 +126,9 @@ _SHELL_SOURCES = (
     "plotly.html", "uplot.html", "time_axis.js", "theme.js",
     "panel_header.js", "panel_header.css", "live_refresh.js",
     "range_nav.js", "range_nav.css", "layout.js", "layout.css", "view_mode.js",
-    "stacked.js", "scaled.js", "navigation.js", "navigation.css",
+    "stacked.js", "scaled.js", "small_plans.js", "navigation.js", "home_tiles.js", "navigation.css",
+    "availability.js", "availability.css", "sanity_alerts.js", "sanity_alerts.css",
+    "subscriptions_tab.js", "subscriptions_tab.css",
 )
 
 
@@ -177,8 +187,16 @@ def _shell_mapping() -> dict[str, str]:
         "__VIEW_MODE_JS__": VIEW_MODE_JS,
         "__STACKED_JS__": STACKED_JS,
         "__SCALED_JS__": SCALED_JS,
+        "__SMALL_PLANS_JS__": SMALL_PLANS_JS,
         "__NAVIGATION_JS__": NAVIGATION_JS,
+        "__HOME_TILES_JS__": HOME_TILES_JS,
+        "__AVAILABILITY_JS__": _static("availability.js"),
+        "__AVAILABILITY_CSS__": _static("availability.css"),
         "__NAVIGATION_CSS__": NAVIGATION_CSS,
+        "__SANITY_ALERTS_JS__": SANITY_ALERTS_JS,
+        "__SANITY_ALERTS_CSS__": SANITY_ALERTS_CSS,
+        "__SUBSCRIPTIONS_TAB_JS__": SUBSCRIPTIONS_TAB_JS,
+        "__SUBSCRIPTIONS_TAB_CSS__": SUBSCRIPTIONS_TAB_CSS,
     }
 
 
@@ -202,7 +220,7 @@ def _register(name: str, path: Path, note: str) -> None:
     print(f"  ok  {name:36} → {path}")
 
 
-_AGY_WEEK_BUCKETS = ("Gemini week", "Claude+GPT week")
+_AGY_WEEK_BUCKETS = ("Gemini week",)
 # His words, 10 Oct 2026. Shown as the hover on the two separated rows.
 DISTINGUISH_QUOTE = (
     "why is it all for antigravity? Is antigravity and Gemini different or the same quota? I'm confused."
@@ -211,22 +229,7 @@ _CREDIT_EVENT_KINDS = frozenset({"expired_reset", "unmatched_redemption"})
 
 
 def _plan_utilisation_series(vendor: str, labels: list[str], primary: str) -> tuple[list[str], float]:
-    """Series that feed plan utilisation, and the share of one window's value.
-
-    Antigravity publishes two week buckets and no split, so each gets half.
-    A vendor with one series keeps that series at the full allocation.
-    """
-    if base_vendor(vendor) == "Gemini":
-        chosen = []
-        for base_label in _AGY_WEEK_BUCKETS:
-            match = next(
-                (label for label in labels if ACCOUNT_SERIES_BASE.get(label, label) == base_label),
-                None,
-            )
-            if match:
-                chosen.append(match)
-        if len(chosen) >= 2:
-            return chosen, 0.5
+    """Series that feed plan utilisation, and the share of one window's value."""
     return ([primary] if primary else []), 1.0
 
 
@@ -293,20 +296,20 @@ def _marker_colors(kind: str, series_color: str) -> dict:
             "edge": "#B00020",
             "face": "rgba(253,236,234,0.95)",
             "edge_dark": "#ff5c72",
-            "face_dark": "rgba(176,0,32,0.22)",
+            "face_dark": "rgba(48,15,24,0.92)",
         }
     if kind in {"free", "credit_used"}:
         return {
             "edge": "#1B7A3D",
             "face": "rgba(232,248,238,0.95)",
             "edge_dark": "#3ddc84",
-            "face_dark": "rgba(27,122,61,0.22)",
+            "face_dark": "rgba(14,42,27,0.92)",
         }
     return {
         "edge": series_color,
         "face": "rgba(255,255,255,0.92)",
         "edge_dark": series_color,
-        "face_dark": "rgba(255,255,255,0.08)",
+        "face_dark": "rgba(28,32,42,0.92)",
     }
 
 
@@ -524,13 +527,15 @@ def _load_spend_rows(samples: Path | None) -> SpendIndex:
     created when it is missing). JSONL fixtures still load full rows.
     """
     from ai_quotas.spend import load_spend
-    from ai_quotas.storage import is_database, load_spend_columns
+    from ai_quotas.storage import is_database, load_spend_columns, load_spend_enriched
 
     try:
         if samples is not None:
             p = Path(samples)
             if is_database(p):
-                columns = load_spend_columns(p)
+                columns = load_spend_enriched(p)
+                if columns is None:
+                    columns = load_spend_columns(p)
                 if columns is not None:
                     return SpendIndex(columns)
                 return SpendIndex(load_spend(p) if p.is_file() else [])
@@ -617,23 +622,7 @@ def _google_product_title(blob: str, product: str) -> str:
 
 
 def _agy_window_share(df, vendor: str) -> float:
-    """Half the plan when Gemini and Claude+GPT week both exist for this login.
-
-    They are one Google subscription with no published split. Separate rows
-    must not each claim the full price.
-    """
-    base = base_vendor(vendor)
-    if base not in ("Gemini", "Antigravity"):
-        return 1.0
-    if df is None or "series" not in getattr(df, "columns", []):
-        return 1.0
-    account = ACCOUNT_VENDOR_ACCOUNT.get(vendor)
-    suffix = f" · {account}" if account else ""
-    present = set(df["series"].astype(str))
-    gemini = f"Gemini week{suffix}"
-    claude = f"Claude+GPT week{suffix}"
-    if gemini in present and claude in present:
-        return 0.5
+    """Gemini receives 100% of its Google subscription allocation."""
     return 1.0
 
 
@@ -769,6 +758,7 @@ def _vendor_panel_payload(
     spend_rows: list | None = None,
     credits: list | None = None,
     boosts: list | None = None,
+    acct_hints: dict | None = None,
 ) -> dict:
     """Shared JSON payload for one vendor panel (plotly / uplot dashboards).
 
@@ -783,24 +773,55 @@ def _vendor_panel_payload(
     config = subscriptions.load_config()
     base = base_vendor(vendor)
     provider = _VENDOR_PROVIDER.get(base, base.lower())
-    if base == "Antigravity" and any(
-        str(ACCOUNT_SERIES_BASE.get(s, s)).startswith("Claude+GPT") for s in order
-    ):
-        provider = "agy"
-    subscription = subscriptions.resolve(provider, plan_at(df, vendor, datetime.now().astimezone()), config)
-    declared = _declared_google_subscription(df, vendor, subscription.get("plan"))
-    if declared:
-        declared = {**declared, "monthly_usd": subscriptions.resolve(provider, declared.get("plan"), config).get("monthly_usd")}
     sources = df.attrs.get("sources") or {}
     source = sources.get(vendor)
-    if not source and base == "Antigravity" and provider == "agy":
-        # account_attrs groups this RPC under Gemini; both pools have the same
-        # authenticated login, including the CLI's unnamed primary panel.
-        account = ACCOUNT_VENDOR_ACCOUNT.get(vendor)
-        source = sources.get("Gemini" + (f" · {account}" if account else ""))
+    resolved_account = (source or {}).get("account") or ACCOUNT_VENDOR_ACCOUNT.get(vendor)
+    g_billing = _google_ai_billing(resolved_account) if provider == "agy" else None
+    live_sub = live_subscriptions.load_for_account(provider, resolved_account) if resolved_account else None
+    effective_plan = (live_sub or {}).get("plan") or plan_at(df, vendor, datetime.now().astimezone())
+    subscription = subscriptions.resolve_for_account(
+        provider,
+        effective_plan,
+        account=resolved_account,
+        google_billing=g_billing,
+        config=config,
+    )
+    if isinstance(live_sub, dict):
+        subscription = {
+            **subscription,
+            "live_plan": live_sub.get("plan"),
+            "fable_included": live_sub.get("fable_included"),
+            "fable_available": live_sub.get("fable_available"),
+            "extra_credits_funded": live_sub.get("extra_credits_funded"),
+            "refreshed_at": live_sub.get("refreshed_at"),
+            "sanity_warnings": list(live_sub.get("sanity_warnings") or []),
+        }
+    declared = _declared_google_subscription(df, vendor, subscription.get("plan"))
+    if declared:
+        declared = {
+            **declared,
+            "monthly_usd": subscriptions.resolve_for_account(
+                provider,
+                declared.get("plan"),
+                account=resolved_account,
+                google_billing=g_billing,
+                config=config,
+            ).get("monthly_usd"),
+        }
     spend_rows = spend_rows or []
-    tpp = tokens_per_percent(
-        df, resets, spend_rows, vendor, PRIMARY_SERIES.get(vendor)
+    primaries = df.attrs.get("primaries") or {}
+    hints = acct_hints if acct_hints is not None else subscription_history.load_account_hints()
+    tier_start, group_plans = subscription_history.tier_calibration_start(provider, resolved_account, hints)
+    is_shared = subscription_history.is_shared_account(provider, resolved_account, hints)
+    cal = calibrate_panel_tokens(
+        df, resets, spend_rows, vendor, PRIMARY_SERIES.get(vendor),
+        primaries=primaries, tier_start=tier_start,
+        group_epoch_plans=group_plans, is_shared=is_shared,
+    )
+    tpp = (
+        cal["tokens_per_pct"]
+        if cal is not None
+        else tokens_per_percent(df, resets, spend_rows, vendor, PRIMARY_SERIES.get(vendor))
     )
     series_payload = []
     tick_payload = []
@@ -839,6 +860,9 @@ def _vendor_panel_payload(
                 "window_usd": round(win_usd, 4),
                 "point_usd": point_usd,
                 "tokens_per_pct": None if session or tpp is None else round(tpp, 4),
+                "flagship_tokens_per_pct": None if session or cal is None else cal["flagship_tokens_per_pct"],
+                "api_usd_per_pct": None if session or cal is None else cal["api_usd_per_pct"],
+                "flagship_unit": None if session or cal is None else cal["flagship_unit"],
                 "t": [int(ts.timestamp()) for ts in g["ts_local"]],
                 "y": [None if pd.isna(v) else round(float(v), 2) for v in g["remaining_percent"]],
                 "resets_at": _series_reset_unix(g),
@@ -958,8 +982,19 @@ def _vendor_panel_payload(
     account_alias = account_labels().get((account or "").lower())
     account_label = account_alias or (
         "personal" if not ACCOUNT_VENDOR_ACCOUNT.get(vendor) else (account or "unknown").split("@")[0])
+    reset_inventory = None
+    if provider == "claude" and account:
+        from ai_quotas.claude_reset_store import inventory_from_rows
+        from ai_quotas.claude_reset_worker import is_configured
+
+        reading = inventory_from_rows(account, credit_rows)
+        if is_configured(account) or reading.get("attempted_at"):
+            reset_inventory = reading
+    elif provider == "codex" and account:
+        reset_inventory = _codex_inventory(credit_rows, account)
     return {
         "vendor": vendor,
+        "reset_inventory": reset_inventory,
         "account_label": account_label,
         # Set by the owner ([account_labels] / AI_QUOTAS_ACCOUNT_LABELS_JSON); the header shows it.
         "account_alias": account_alias,
@@ -1025,8 +1060,30 @@ def _vendor_panel_payload(
             "command": "make sample",
         }), **((df.attrs.get("setups") or {}).get(vendor) or {})},
         "resets": rlist,
-        "spend": daily_spend_for_vendor(spend_rows, vendor),
+        "spend": daily_spend_for_vendor(spend_rows, vendor, primaries=primaries),
+        "token_calibration": cal,
+        "sanity_alerts": [],
     }
+
+
+def _attach_panel_sanity_alerts(panels: list[dict], alerts: list[dict]) -> None:
+    """Attach each sanity alert to its matching panel(s) for per-card warning popovers."""
+    for panel in panels:
+        p_prov = str(panel.get("provider") or (panel.get("subscription") or {}).get("provider") or "").lower()
+        p_acct = ((panel.get("source") or {}).get("account") or panel.get("account") or "").strip().lower() or None
+        p_vendor = panel.get("vendor")
+        matched = []
+        for alert in alerts:
+            a_prov = str(alert.get("provider") or "").lower()
+            a_acct = (alert.get("account") or "").strip().lower() or None
+            a_vendor = alert.get("vendor")
+            if a_prov != p_prov:
+                continue
+            if a_acct and p_acct and a_acct == p_acct:
+                matched.append(alert)
+            elif not a_acct and a_vendor and a_vendor == p_vendor:
+                matched.append(alert)
+        panel["sanity_alerts"] = matched
 
 
 def write_panels(
@@ -1044,12 +1101,34 @@ def write_panels(
     page whose sources were redeployed reloads itself once.
     """
     vendors = panel_vendors(df)
+    acct_hints = subscription_history.load_account_hints()
     panels = [
         _vendor_panel_payload(
-            df, resets, v, spend_rows=spend_rows, credits=credits, boosts=boosts
+            df, resets, v, spend_rows=spend_rows, credits=credits, boosts=boosts,
+            acct_hints=acct_hints,
         )
         for v in vendors
     ]
+    proportions = cost_sanity.evaluate_cost_proportions(
+        panels,
+        shared_keys=acct_hints["shared_keys"],
+        shared_notes=acct_hints["shared_notes"],
+        employer_keys=acct_hints["employer_keys"],
+    )
+    billing = billing_audit.evaluate_billing(panels)
+    timeline = subscription_history.build_subscription_timeline(
+        df, resets, spend_rows, panels, proportions, billing, hints=acct_hints
+    )
+    all_alerts = [d for d in timeline["discrepancies"] if d.get("severity") == "warn"]
+    _attach_panel_sanity_alerts(panels, all_alerts)
+    print(
+        f"{datetime.now().isoformat(timespec='seconds')} sanity-check: "
+        f"{len(all_alerts)} alerts ({len(proportions['alerts'])} proportion, "
+        f"{len(billing['alerts'])} billing) across {len(proportions['rows'])} plans"
+        + (f" billing_error={billing['error']}" if billing.get("error") else ""),
+        file=sys.stderr,
+        flush=True,
+    )
     payload = {
         "shell_version": SHELL_VERSION,
         "release_commit": _release_commit(),
@@ -1059,6 +1138,12 @@ def write_panels(
         "panels": panels,
         "api_tracking": api_tracking.snapshot(panels),
         "service_usage": df.attrs.get("service_usage", {}),
+        "sanity_check": {
+            "alerts": all_alerts,
+            "proportions": proportions,
+            "billing": billing,
+            "timeline": timeline,
+        },
     }
     path = out_root / PANELS_NAME
     _write_cached(path, json.dumps(payload, separators=(",", ":")))
@@ -1195,6 +1280,30 @@ def write_index(
     return path
 
 
+def _codex_inventory(rows: list[dict], account: str) -> dict | None:
+    """Show the most recent complete listing for this login, including an explicit zero."""
+    mine = [r for r in rows if r.get("provider") == "codex" and r.get("account") == account]
+    attempt = latest_probe(mine).get("codex")
+    if not attempt:
+        return None
+    answered = [r for r in mine if r.get("status") in {"available", "none"}]
+    verified = latest_probe(answered).get("codex", {}).get("ts")
+    tick = [r for r in answered if r["ts"] == verified]
+    credits = summarize(tick).get("codex", {}).get("credits", [])
+    groups = {}
+    for credit in credits:
+        key = (credit.get("title") or "Full reset", credit.get("expires_at"))
+        groups[key] = groups.get(key, 0) + 1
+    failed = attempt.get("status") not in {"available", "none"}
+    return {
+        "account": account, "checked_at": verified, "attempted_at": attempt["ts"],
+        "status": "error" if failed else "ok",
+        "error": (attempt.get("reason") or "Codex reset inventory unavailable") if failed else None,
+        "groups": [{"title": title, "expires_at": expiry, "count": count}
+                   for (title, expiry), count in sorted(groups.items(), key=lambda g: g[0][1] or "~")],
+    }
+
+
 def _split_credits(df, resets, rows: list[dict]) -> tuple[list[dict], list]:
     """Primary-login credit rows + credit events for every login's panel.
 
@@ -1265,7 +1374,10 @@ def generate_plots(
     views = {}
     now = datetime.now().astimezone()
     shown = df["vendor"].dropna().unique().tolist() if "vendor" in df else []
+    hide_orca = bool(df.attrs.get("hide_orca_antigravity"))
     for vendor in VENDORS:
+        if hide_orca and vendor == "Antigravity":
+            continue
         provider = _VENDOR_PROVIDER.get(vendor, vendor.lower())
         plan = plan_at(df, vendor, now)
         # Every plan an account of this provider reports now: "Set cost" on an

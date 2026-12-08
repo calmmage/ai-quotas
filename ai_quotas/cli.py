@@ -1,10 +1,10 @@
 """ai-quotas — subscription quota table (canonical human view).
 
-One table of used% + burn/need rates across vendors and time horizons.
-Soft-collects when the latest sample is older than 5 minutes. ``--refresh`` /
-``-r`` forces a collect; ``--no-refresh`` always uses the cache.
+Quota, remaining balance, reset and reading age for each account.
+Immediately shows stored readings for every account. ``--refresh`` / ``-r``
+collects first; regular samplers keep the cache updated. ``--full`` adds rates.
 
-Columns: quota | used | resets | burn 24h | need rem | burn tot | need avg.
+``--full`` retains the detailed burn/need rates and source notes.
 """
 
 from __future__ import annotations
@@ -43,8 +43,6 @@ AGY_DEFAULT_WINDOWS = frozenset(
         "5h_gemini_pro",
         "week_gemini_pro",
         "week_gemini_argon",
-        "5h_opus",
-        "week_opus",
     }
 )
 TITLES: dict[tuple[str, str], str] = {
@@ -58,10 +56,6 @@ TITLES: dict[tuple[str, str], str] = {
     ("agy", "week_gemini_flash"): "Gemini Flash week",
     ("agy", "week_gemini_pro"): "Gemini week",
     ("agy", "week_gemini_argon"): "Argon cap",
-    ("agy", "5h_opus"): "Claude+GPT 5h",
-    ("agy", "week_gpt"): "GPT week",
-    ("agy", "week_opus"): "Claude+GPT week",
-    ("agy", "week_sonnet"): "Sonnet week",
     ("agy", "worst"): "Agy worst",
     ("openrouter", "credits"): "OpenRouter",
     ("openrouter", "unknown"): "OpenRouter",
@@ -490,6 +484,8 @@ def filter_default_rows(rows: list[dict], *, full: bool = False) -> list[dict]:
     for r in rows:
         provider = str(r.get("provider") or "?")
         window = str(r.get("window") or "")
+        if window.startswith("5h"):
+            continue
         if provider in DEFAULT_ALL_PROVIDERS:
             out.append(r)
         elif provider == "agy" and window in AGY_DEFAULT_WINDOWS:
@@ -552,8 +548,8 @@ LEGEND_LINES = (
     "colors    = green on target · warm=OVER (orange→red) · cool=UNDER (cyan→blue)",
     "need rem  = soft amber/orange when ≫ need avg (must accelerate to finish quota)",
     "resets    = red ≤1/7 of window left · orange ≤1/3 · white otherwise",
-    "default   = all claude/codex/grok; private agy shows Gemini and Claude+GPT (--full for the rest)",
-    "refresh   = soft-collect if sample older than 5m; -r forces; --no-refresh skips",
+    "default   = every account; weekly/monthly quotas; --full adds burn rates and all windows",
+    "refresh   = immediate saved readings; -r fetches now; --no-refresh stays offline",
 )
 
 
@@ -590,7 +586,9 @@ def _pick_primary_row(rows: list[dict], provider: str) -> dict | None:
     if not group:
         return None
     by_win = {str(r.get("window") or ""): r for r in group}
-    for key in ("week", "week_fable", "month"):
+    if provider == "claude":
+        return by_win.get("week")
+    for key in ("week", "month"):
         if key in by_win:
             return by_win[key]
     weekish = [
@@ -875,8 +873,10 @@ def table_rows(
             note = f"stale {human_ago(r['ts'])}"
         avail: int | None = None
         total: float | None = None
-        if primary_windows.get(provider) == window and provider in credits:
-            avail = int(credits[provider].get("available") or 0)
+        block = credits.get(provider, {})
+        show_resets = primary_windows.get(provider) == window or (provider == "claude" and window == "week_fable")
+        if show_resets and block.get("status") in {"available", "none"}:
+            avail = sum((c.get("scope") or "week") == window for c in block.get("credits", []))
             total = remaining_total(
                 float(r["used_percent"]) if r.get("used_percent") is not None else None,
                 avail,
@@ -961,7 +961,7 @@ def account_source_lines(
         bits: list[str] = []
         latest = core.latest_ok_by_provider_window(rows)
         for (_p, window), row in sorted(latest.items(), key=lambda kv: period_rank(kv[0][1])):
-            if window in {"overage_credits", "credits_balance"}:
+            if window in {"overage_credits", "credits_balance"} or window.startswith("5h"):
                 continue
             if prov == "agy" and window not in AGY_DEFAULT_WINDOWS:
                 continue  # same two buckets as the table, not every model alias
@@ -997,7 +997,7 @@ def format_reset_credit_line(credits: dict[str, dict[str, Any]], providers: list
             parts.append(f"{prov} ?")
             continue
         n = int(block.get("available") or 0)
-        if n:
+        if n and block.get("status") == "available":
             nxt = block["credits"][0]
             exp = core.parse_ts(nxt.get("expires_at"))
             hrs = nxt.get("expires_in_hours")
@@ -1095,12 +1095,15 @@ def print_live_table(
     legend: bool = False,
     advisory: bool = True,
     samples_path_override: Path | None = None,
+    samples: list[dict] | None = None,
+    columns: int | None = None,
 ) -> int:
     # Load samples for metrics through the same path resolution
-    if samples_path_override is not None:
-        samples = core.load_samples(samples_path_override)
-    else:
-        samples = core.load_samples()
+    if samples is None:
+        if samples_path_override is not None:
+            samples = core.load_samples(samples_path_override)
+        else:
+            samples = core.load_samples()
 
     fresh_providers = {r.get("provider") for r in rows if same_tick(r.get("ts"), newest)}
     rows = [
@@ -1139,7 +1142,7 @@ def print_live_table(
         except ValueError:
             pass
 
-    lay = compute_layout(full=full)
+    lay = compute_layout(full=full, columns=columns)
     h_b24, h_need, h_btot, h_navg = rate_headers(lay.rate)
     mode = "" if full else "  [default; --full for all + notes]"
     print(f"\n  AI SUBSCRIPTION QUOTA{age}{mode}\n")
@@ -1302,13 +1305,19 @@ def should_soft_refresh(
 
 
 def _cmd_table(args: argparse.Namespace, path: Path) -> int:
-    _, newest_before = load_latest(path)
-    if args.no_refresh:
-        pass
-    elif args.refresh:
-        sample_now(path=path)
-    elif should_soft_refresh(newest_before):
-        sample_now(path=path)
+    if args.refresh and not args.no_refresh:
+        print("Fetching current quotas…", file=sys.stderr, flush=True)
+        sample_now(path=path, progress=True)
+
+    if not args.full and not args.json:
+        from ai_quotas.quick_table import print_quick_table
+        samples = core.without_orca_antigravity(
+            core.load_samples(path, all_accounts=True, latest_only=True)
+        )
+        result = print_quick_table(samples, path=path, sort_by=args.sort)
+        if args.legend:
+            print_legend()
+        return result
 
     rows, newest = load_latest(path)
     if not rows:
@@ -1594,6 +1603,15 @@ def _cmd_sample(args: argparse.Namespace, path: Path) -> int:
                 f" scanned {spend_info.get('scanned_files', 0)}"
                 f"{extra} → {spend_path()}"
             )
+    if (not sampler_node and not args.no_append and providers is None
+            and path == samples_path() and path.suffix.lower() in {".db", ".sqlite", ".sqlite3"}):
+        from ai_quotas.api_credits_sync import sync_due
+
+        sync_due()
+        if config.section("claude_reset_profiles"):
+            from ai_quotas.claude_reset_worker import check_due
+
+            check_due(path)
     if sampler_node:
         from ai_quotas.notify import ping_role
 
@@ -1786,14 +1804,26 @@ def _cmd_agentic_step_check(args: argparse.Namespace, path: Path) -> int:
     return 1 if verdict.get("verdict") == "substantial" else 0
 
 
+def _evaluate_every_account(path: Path) -> dict[str, Any]:
+    """Verdicts for every login with its banked resets (Petr, 29 Nov 2026:
+    "MAKE SURE IT LOOKS AT ALL ACCOUNTS NOT JUST ONE" · "TAKE THE RESETS INTO ACCOUNT")."""
+    from ai_quotas import advice
+
+    samples = core.load_samples(path, all_accounts=True)
+    try:
+        credit_rows = load_reset_credits(samples_path(path))
+    except Exception:  # noqa: BLE001 — no credit store: judge without resets
+        credit_rows = []
+    return core.evaluate_accounts(samples, credit_rows, labels=advice.labels())
+
+
 def _cmd_verdicts(args: argparse.Namespace, path: Path) -> int:
     if not args.no_refresh and (args.refresh or should_soft_refresh(load_latest(path)[1])):
         if not args.no_sample:
             sample_now(path=path)
-    samples = core.load_samples(path)
-    result = core.evaluate(samples)
+    result = _evaluate_every_account(path)
     if args.pretty:
-        core.print_pretty(result)
+        core.print_pretty_accounts(result)
     else:
         print(json.dumps(result, indent=2 if args.json else None, ensure_ascii=False))
     return core.exit_code(result)
@@ -1803,8 +1833,7 @@ def _cmd_pick(args: argparse.Namespace, path: Path) -> int:
     if not args.no_refresh and (args.refresh or should_soft_refresh(load_latest(path)[1])):
         if not args.no_sample:
             sample_now(path=path)
-    samples = core.load_samples(path)
-    result = core.evaluate(samples)
+    result = _evaluate_every_account(path)
     from ai_quotas.tiers import candidates_for
 
     tier = getattr(args, "tier", None) or None
@@ -1816,11 +1845,88 @@ def _cmd_pick(args: argparse.Namespace, path: Path) -> int:
         candidates = tuple(
             c.strip() for c in str(raw_candidates or "grok,claude,codex").split(",") if c.strip()
         ) or core.DEFAULT_PICK_CANDIDATES
-    picked = core.pick_harness(result, candidates=candidates, prefer=args.prefer or None)
+    explicit = tuple(
+        c.strip() for c in str(getattr(args, "explicit", None) or "").split(",") if c.strip()
+    )
+    only = str(getattr(args, "account", None) or "").strip().lower()
+    if only and result.get("accounts") is not None:
+        # A caller that launches on one login must be judged on that login alone.
+        result = dict(result)
+        result["accounts"] = [
+            b for b in result["accounts"]
+            if (only == "primary" and b.get("primary"))
+            or only in {str(b.get("label") or "").lower(), str(b.get("account") or "").lower()}
+        ]
+    picked = core.pick_harness(
+        result, candidates=candidates, prefer=args.prefer or None, explicit=explicit or None,
+    )
+    if only:
+        picked["account_filter"] = only
     if tier:
         picked["tier"] = tier
     print(json.dumps(picked, indent=2, ensure_ascii=False))
     return 0 if picked.get("harness") else 2
+
+
+def _cmd_advice(args: argparse.Namespace, path: Path) -> int:
+    """Which models need more usage. Reads stored readings; never samples."""
+    from datetime import timedelta
+
+    from ai_quotas import advice
+
+    now = datetime.now(timezone.utc)
+    samples = core.load_samples(path, all_accounts=True, since=now - timedelta(days=30))
+    report = advice.build(samples, load_reset_credits(path), now=now)
+    reason = None
+    if args.gate:
+        reason = advice.gate(report, now=now)
+        if reason is None:
+            return 3  # not due at this launch: print nothing
+    if args.json:
+        print(json.dumps({**report, "reason": reason}, indent=2, ensure_ascii=False, default=str))
+        return 0
+    color = args.color == "always" or (args.color == "auto" and sys.stdout.isatty()
+                                       and not os.getenv("NO_COLOR"))
+    if args.gate:
+        # The AI-launch pause: the Weekly availability squares, then the advice in a line each.
+        from ai_quotas import availability
+        from ai_quotas.advice_render import brief
+        from ai_quotas.availability_term import render as squares
+
+        accounts, written = availability.load()
+        block = squares(accounts, written=written, color=color)
+        if block:
+            when = f"{now.astimezone():%a %-d %b %H:%M}" + (f" · {reason}" if reason else "")
+            dim = ("\033[2m", "\033[0m") if color else ("", "")
+            print(f"\n  {dim[0]}{when}{dim[1]}\n" + block + "\n\n" + brief(report, color=color))
+            return 0
+    print("\n" + advice.render(report, reason=reason, color=color))
+    return 0
+
+
+def _cmd_availability(args: argparse.Namespace, path: Path) -> int:
+    """Weekly availability squares (the dashboard's first panel) in the terminal, or as a PNG."""
+    from ai_quotas import availability
+
+    accounts, written = availability.load()
+    if not accounts:
+        print("no fresh dashboard data (panels.json): run `ai-quotas sample` or `make deploy`", file=sys.stderr)
+        return 2
+    if args.png:
+        from ai_quotas.availability_png import availability_png
+
+        png = availability_png(accounts, written=written)
+        if not png:
+            print("PNG needs Pillow: `uv sync` (dependency group `report`)", file=sys.stderr)
+            return 2
+        Path(args.png).write_bytes(png)
+        print(args.png)
+        return 0
+    from ai_quotas.availability_term import render
+
+    color = args.color == "always" or (args.color == "auto" and sys.stdout.isatty() and not os.getenv("NO_COLOR"))
+    print("\n" + render(accounts, written=written, color=color))
+    return 0
 
 
 def _cmd_burn(args: argparse.Namespace, path: Path) -> int:
@@ -1936,6 +2042,34 @@ def _cmd_plot(args: argparse.Namespace, path: Path) -> int:
     return 0
 
 
+def _cmd_squares(args: argparse.Namespace, path: Path) -> int:
+    """Filled-squares visualization of remaining quota (terminal or web)."""
+    color = True if args.color == "always" else False if args.color == "never" else None
+    if args.json:
+        from ai_quotas.squares import load_squares_payload
+
+        print(json.dumps(load_squares_payload(path, include_all=args.all), indent=2))
+        return 0
+    if args.web:
+        from ai_quotas.squares_web import run_squares_web
+
+        return run_squares_web(
+            path,
+            port=args.port,
+            include_all=args.all,
+            open_browser=not args.no_open,
+            color=color,
+        )
+    from ai_quotas.squares_term import run_squares_terminal
+
+    return run_squares_terminal(
+        path,
+        include_all=args.all,
+        color=color,
+        watch=args.watch,
+    )
+
+
 def _cmd_dash(args: argparse.Namespace, path: Path) -> int:
     """Generate dashboards and serve them locally until Ctrl-C."""
     try:
@@ -1969,6 +2103,145 @@ def _cmd_dash(args: argparse.Namespace, path: Path) -> int:
     )
 
 
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _tui_available() -> bool:
+    import importlib.util
+
+    if _env_truthy("AI_QUOTAS_PLAIN") or _env_truthy("NO_TUI"):
+        return False
+    return sys.stdin.isatty() and sys.stdout.isatty() and importlib.util.find_spec("textual") is not None
+
+
+def _wants_direct_table(args: argparse.Namespace) -> bool:
+    return any(
+        (
+            getattr(args, "plain", False),
+            args.refresh,
+            args.no_refresh,
+            args.json,
+            args.full,
+            args.legend,
+            args.history,
+            args.sort != "period",
+            not args.advisory,
+        )
+    )
+
+
+def _cmd_help(ap: argparse.ArgumentParser, args: argparse.Namespace, path: Path) -> int:
+    if not getattr(args, "plain", False) and _tui_available():
+        from ai_quotas.tui import run_tui
+
+        return run_tui(path=path, initial_id="table", parser=ap)
+    from ai_quotas.help_catalog import format_grouped_help
+
+    use_color = sys.stdout.isatty() and not os.getenv("NO_COLOR")
+    print(format_grouped_help(ap, color=use_color))
+    return 0
+
+
+def _cmd_tui(ap: argparse.ArgumentParser, args: argparse.Namespace, path: Path) -> int:
+    if _tui_available():
+        from ai_quotas.tui import run_tui
+
+        return run_tui(path=path, initial_id=args.item, parser=ap)
+    from ai_quotas.help_catalog import format_grouped_help
+
+    print(
+        "ai-quotas tui requires a TTY with textual installed (uv sync --extra tui); showing grouped help.",
+        file=sys.stderr,
+    )
+    print(format_grouped_help(ap, color=sys.stdout.isatty() and not os.getenv("NO_COLOR")))
+    return 0
+
+
+def _cmd_morning(args: argparse.Namespace, path: Path) -> int:
+    import re
+    from datetime import timedelta
+
+    from ai_quotas import morning
+    from ai_quotas.help_previews import format_morning_text
+
+    if args.send:
+        report = morning.run_morning(path=path, force=True)
+        payload = {**report, "photos": len(report.get("photos") or [])}
+        print(json.dumps(payload, indent=2, default=str))
+        return 0
+    want_photos = bool(args.png_dir)
+    report = morning.build(
+        path=path,
+        include_photos=want_photos,
+        since=datetime.now(timezone.utc) - timedelta(days=30),
+    )
+    if args.png_dir:
+        out_dir = Path(args.png_dir).expanduser()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        names = list(report.get("panels") or [])
+        for idx, blob in enumerate(report.get("photos") or []):
+            stem = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(names[idx])) if idx < len(names) else f"panel-{idx:02d}"
+            (out_dir / f"{idx:02d}-{stem.strip('-') or 'chart'}.png").write_bytes(blob)
+    if args.json:
+        payload = {**report, "photos": len(report.get("photos") or [])}
+        print(json.dumps(payload, indent=2, default=str))
+        return 0
+    use_color = sys.stdout.isatty() and not os.getenv("NO_COLOR")
+    print(format_morning_text(report, color=use_color))
+    return 0
+
+
+def _cmd_weekly_summary(args: argparse.Namespace, path: Path) -> int:
+    from ai_quotas import weekly_sanity
+
+    report = weekly_sanity.run_weekly_sanity(
+        path=path,
+        send=bool(args.send),
+        force=bool(args.force or not args.send),
+        refresh=not bool(args.no_regen),
+        record=not bool(args.no_record),
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+        return 0
+    s = report.get("summary") or {}
+    print(f"Weekly AI Subscriptions ({report.get('week')}) · delivery={report.get('delivery')} · digest={report.get('digest', 'skip')}")
+    if s:
+        print(
+            f"  Run-rate: ${s.get('monthly_run_rate_usd', 0):,.0f}/mo ({s.get('active_paid_count', 0)} active)"
+            f" · 7d API-eq: ${s.get('api_equiv_7d_usd', 0):,.0f} ({s.get('blended_yield_7d') or '—'}x)"
+            f" · outliers filtered: {s.get('outliers_filtered_count', 0)}"
+        )
+    for d in report.get("discrepancies") or []:
+        if d.get("severity") == "warn":
+            print(f"  [!] {d.get('title')} -> {d.get('proposed_action')}")
+    return 0
+
+
+def _cmd_money(args: argparse.Namespace, path: Path) -> int:
+    from datetime import timedelta
+
+    if args.json:
+        from ai_quotas import morning_money, spend, stacked_plot, storage
+        from ai_quotas.alert_text import local_tz
+
+        now = datetime.now(timezone.utc)
+        doc = stacked_plot.load_panels(now=now)
+        spend_arg = path if path.exists() and storage.is_database(path) else None
+        sec = morning_money.money_section(
+            doc, spend_rows=spend.load_spend(spend_arg), now=now, tz=local_tz(), since=now - timedelta(days=30),
+        )
+        print(json.dumps(sec, indent=2))
+        return 0
+    from ai_quotas.help_previews import format_money_text
+
+    use_color = sys.stdout.isatty() and not os.getenv("NO_COLOR")
+    body, _ = format_money_text(path=path, color=use_color)
+    print(body)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "column legend (also: ai-quotas legend):\n"
@@ -1981,6 +2254,21 @@ def build_parser() -> argparse.ArgumentParser:
         description=__doc__,
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        add_help=False,
+    )
+    ap.add_argument(
+        "-h",
+        "--help",
+        action="store_true",
+        dest="show_help",
+        help="show this help message and exit",
+    )
+    ap.add_argument(
+        "--plain",
+        "--no-tui",
+        action="store_true",
+        dest="plain",
+        help="plain text output; do not launch interactive TUI",
     )
     store_group = ap.add_mutually_exclusive_group()
     store_group.add_argument(
@@ -2004,7 +2292,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh",
         "-r",
         action="store_true",
-        help="force a fresh collect now (ignore 5-minute soft cache)",
+        help="fetch current quotas before displaying (default: immediate saved readings)",
     )
     refresh_g.add_argument(
         "--no-refresh",
@@ -2019,7 +2307,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--full",
         action="store_true",
-        help="show every provider window + note column",
+        help="detailed burn rates, every provider window and source notes",
     )
     ap.add_argument(
         "--sort",
@@ -2036,7 +2324,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--advisory",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="2–3 use-more/use-less lines after the table (default: on)",
+        help="2–3 use-more/use-less lines in the detailed --full view (default: on)",
     )
     ap.add_argument(
         "--history",
@@ -2132,10 +2420,36 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="use this harness when it is still OK; otherwise the lowest-used OK",
     )
+    p_pick.add_argument(
+        "--explicit",
+        default=None,
+        help="comma list Petr named: returned unless really over (100%% used with no reset "
+             "banked, or an individual cap); the pace verdict stays on the row as a note",
+    )
+    p_pick.add_argument(
+        "--account",
+        default=None,
+        help="judge one login only: its label (work, shared, main), its email, or 'primary'; "
+             "for a caller that cannot launch on another login",
+    )
     p_pick.add_argument("--json", action="store_true", default=True, help="always JSON (accepted for symmetry)")
     p_pick.add_argument("--no-sample", action="store_true")
     p_pick.add_argument("--refresh", "-r", action="store_true")
     p_pick.add_argument("--no-refresh", action="store_true")
+
+    p_advice = sub.add_parser(
+        "advice",
+        help="which models need more usage: every account, pool and banked reset (stored readings)",
+    )
+    p_advice.add_argument("--json", action="store_true")
+    p_advice.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                          help="auto: colour on a terminal (NO_COLOR switches it off)")
+    p_advice.add_argument(
+        "--gate",
+        action="store_true",
+        help="AI-launch gate: print only on the first launch of the day, after a 6h pause, "
+             "or after a reset; exit 3 when not due",
+    )
 
     p_burn = sub.add_parser(
         "burn",
@@ -2409,6 +2723,67 @@ def build_parser() -> argparse.ArgumentParser:
         help="heal Grok auth (OIDC refresh + same-account copy from ~/.grok/auth.json) and print the login tip",
     )
     p_grok.add_argument("--json", action="store_true")
+
+    p_help = sub.add_parser(
+        "help",
+        help="grouped command explorer (TUI on TTY, plain grouped text otherwise)",
+    )
+    p_help.add_argument(
+        "--plain",
+        "--no-tui",
+        action="store_true",
+        dest="plain",
+        help="print grouped help text and exit",
+    )
+
+    p_tui = sub.add_parser(
+        "tui",
+        help="launch the interactive help and preview TUI",
+    )
+    p_tui.add_argument("--item", type=str, default="table", help="initial command item to focus")
+
+    p_morning = sub.add_parser(
+        "morning",
+        help="show or send the daily morning quota digest",
+    )
+    p_morning.add_argument("--send", action="store_true", help="send morning digest album now")
+    p_morning.add_argument("--json", action="store_true", help="machine-readable morning report")
+    p_morning.add_argument("--png-dir", type=str, default=None, help="optional directory to save chart PNGs")
+
+    p_weekly = sub.add_parser(
+        "weekly-summary",
+        help="refresh subscriptions dashboard and preview or send weekly summary",
+    )
+    p_weekly.add_argument("--send", action="store_true", help="deliver weekly summary card now")
+    p_weekly.add_argument("--force", action="store_true", help="run even if not scheduled or already sent this week")
+    p_weekly.add_argument("--no-regen", action="store_true", help="reuse existing panels.json without regenerating")
+    p_weekly.add_argument("--no-record", action="store_true", help="do not mark this ISO week as sent in alert-state.json")
+    p_weekly.add_argument("--json", action="store_true", help="machine-readable weekly summary report")
+
+    p_money = sub.add_parser(
+        "money",
+        help="unused subscription $, expiring credits, and yesterday burn",
+    )
+    p_money.add_argument("--json", action="store_true", help="machine-readable money summary")
+
+    p_avail = sub.add_parser(
+        "availability",
+        help="Weekly availability squares: estimated tokens left per account (terminal or --png)",
+    )
+    p_avail.add_argument("--png", metavar="FILE", help="write the Telegram picture to FILE instead")
+    p_avail.add_argument("--color", choices=("auto", "always", "never"), default="auto")
+
+    p_squares = sub.add_parser(
+        "squares",
+        help="simple filled-squares view of remaining quota (terminal or --web)",
+    )
+    p_squares.add_argument("--web", action="store_true", help="launch web version and auto-open in browser")
+    p_squares.add_argument("--port", type=int, default=8877, help="web server port (default: 8877)")
+    p_squares.add_argument("--no-open", action="store_true", help="do not auto-open browser with --web")
+    p_squares.add_argument("--all", action="store_true", help="include excluded and stale/missing accounts")
+    p_squares.add_argument("--watch", type=float, default=None, help="refresh terminal view every N seconds")
+    p_squares.add_argument("--color", choices=("auto", "always", "never"), default="auto")
+    p_squares.add_argument("--json", action="store_true", help="machine-readable squares JSON")
     return ap
 
 
@@ -2417,11 +2792,24 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     path = database_path(args.database) if args.database else samples_path(args.samples)
 
+    if getattr(args, "show_help", False):
+        return _cmd_help(ap, args, path)
+
     # Back-compat: --history on root
     if getattr(args, "history", False) and not args.command:
         return _cmd_history(args, path)
 
     cmd = args.command
+    if cmd == "help":
+        return _cmd_help(ap, args, path)
+    if cmd == "tui":
+        return _cmd_tui(ap, args, path)
+    if cmd == "morning":
+        return _cmd_morning(args, path)
+    if cmd == "weekly-summary":
+        return _cmd_weekly_summary(args, path)
+    if cmd == "money":
+        return _cmd_money(args, path)
     if cmd == "subscription":
         if args.detect:
             return _cmd_subscription_detect(args, path)
@@ -2453,6 +2841,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_verdicts(args, path)
     if cmd == "pick":
         return _cmd_pick(args, path)
+    if cmd == "advice":
+        return _cmd_advice(args, path)
     if cmd == "burn":
         return _cmd_burn(args, path)
     if cmd == "history":
@@ -2469,8 +2859,16 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_agentic_step_check(args, path)
     if cmd == "dash":
         return _cmd_dash(args, path)
+    if cmd == "availability":
+        return _cmd_availability(args, path)
+    if cmd == "squares":
+        return _cmd_squares(args, path)
 
-    # Default: table
+    # Default: interactive TUI on bare TTY runs, otherwise quick/detailed table
+    if not _wants_direct_table(args) and _tui_available():
+        from ai_quotas.tui import run_tui
+
+        return run_tui(path=path, initial_id="table", parser=ap)
     return _cmd_table(args, path)
 
 

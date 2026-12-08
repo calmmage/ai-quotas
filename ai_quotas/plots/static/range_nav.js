@@ -144,8 +144,8 @@ function mountRangeNav(host, controller, opts) {
     <div class="range-body">
       <canvas width="600" height="44"></canvas>
       <div class="range-window" role="slider" aria-label="Visible time window">
-        <button type="button" class="range-handle left" aria-label="Window start"></button>
-        <button type="button" class="range-handle right" aria-label="Window end"></button>
+        <button type="button" class="range-handle left" aria-label="Window start" title="Drag to adjust visible start date"></button>
+        <button type="button" class="range-handle right" aria-label="Window end" title="Drag to adjust visible end date"></button>
       </div>
     </div>`;
   const canvas = host.querySelector('canvas');

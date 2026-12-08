@@ -112,8 +112,12 @@ def resolve(provider: str, plan: str | None, config: dict | None = None) -> dict
             catalog_price, catalog_label = 200.0, "Claude Max 20x"
         elif "max_5x" in key or key == "max_5x":
             catalog_price, catalog_label = 100.0, "Claude Max 5x"
-        elif key == "pro" or key.startswith("pro+"):
+        elif key in ("pro", "claude_pro", "default_claude_ai") or key.startswith("pro+") or (
+            "default_claude_ai" in key and "team" not in key and "enterprise" not in key
+        ):
             catalog_price, catalog_label = 20.0, "Claude Pro"
+        elif key in ("free", "claude_free") or key.startswith("free+"):
+            catalog_price, catalog_label = 0.0, "Claude Free"
     elif provider == "codex":
         catalog = {
             "plus": (20.0, "ChatGPT Plus"),
@@ -142,10 +146,12 @@ def resolve(provider: str, plan: str | None, config: dict | None = None) -> dict
         }
         if key in grok_catalog:
             catalog_price, catalog_label = grok_catalog[key]
-        elif isinstance(entry, dict) and entry.get("monthly_usd") == 300:
+        elif isinstance(entry, dict) and isinstance(entry.get("monthly_usd"), (int, float)) and entry["monthly_usd"] >= 200:
             catalog_label = "Grok Ultra"
     elif provider in ("agy", "gemini"):
         agy_catalog = {
+            "google_ai_ultra": (249.99, "Antigravity Ultra"),
+            "gemini_ultra": (249.99, "Antigravity Ultra"),
             "google_ai_pro": (20.0, "Antigravity Pro"),
             "google_ai_plus": (10.0, "Antigravity Plus"),
             "gemini_pro": (20.0, "Antigravity Pro"),
@@ -175,6 +181,47 @@ def resolve(provider: str, plan: str | None, config: dict | None = None) -> dict
         result.update(monthly_usd=catalog_price, label=catalog_label or plan or "Detected subscription", source="detected list price")
         return result
     return result
+
+
+def resolve_for_account(
+    provider: str,
+    plan: str | None,
+    *,
+    account: str | None = None,
+    google_billing: dict[str, Any] | None = None,
+    config: dict | None = None,
+    today: str | None = None,
+) -> dict:
+    """Resolve subscription price with per-account Google billing overrides."""
+    base = resolve(provider, plan, config)
+    if provider not in ("agy", "gemini") or not isinstance(google_billing, dict):
+        return base
+    from datetime import date
+
+    day = today or date.today().isoformat()
+    valid_before = google_billing.get("valid_before")
+    if isinstance(valid_before, str) and valid_before and day >= valid_before:
+        return base
+    prev_usd = base.get("monthly_usd")
+    if google_billing.get("cancelled") is True:
+        ends = google_billing.get("ends")
+        raw_usd = google_billing.get("monthly_usd")
+        if raw_usd == 0 or (isinstance(ends, str) and ends and day > ends):
+            return {
+                **base,
+                "monthly_usd": 0.0,
+                "source": "google_ai_billing (cancelled)",
+                "catalog_or_global_monthly_usd": prev_usd,
+            }
+    raw_usd = google_billing.get("monthly_usd")
+    if isinstance(raw_usd, (int, float)) and not isinstance(raw_usd, bool) and raw_usd >= 0:
+        return {
+            **base,
+            "monthly_usd": float(raw_usd),
+            "source": "google_ai_billing",
+            "catalog_or_global_monthly_usd": prev_usd,
+        }
+    return base
 
 
 def allocation_value(subscription: dict, hours: float) -> float | None:

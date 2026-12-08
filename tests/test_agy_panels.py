@@ -31,7 +31,7 @@ CLAUDE_WINDOWS = (
     "5h_opus",
     "5h_sonnet",
 )
-DRAWN = ("Gemini week", "Gemini 5h", "Claude+GPT week", "Claude+GPT 5h")
+DRAWN = ("Gemini week", "Gemini 5h")
 
 
 def _row(ts, provider, window, used, *, account, plan, default=False, status="ok"):
@@ -142,8 +142,8 @@ const cases = [
   [{vendor: 'Gemini · plus@example.com', subscription: {provider: 'agy', plan: 'Google AI Plus', label: 'Antigravity Plus'}}, 'Gemini Plus'],
   [{vendor: 'Gemini', subscription: {provider: 'agy', plan: 'Antigravity Starter Quota', label: 'Antigravity Starter Quota'}}, 'Gemini Free'],
   [{vendor: 'Gemini', subscription: {provider: 'agy', plan: '', label: 'Plan not reported'}}, 'Gemini'],
-  [{vendor: 'Antigravity', subscription: {provider: 'agy', plan: 'Google AI Pro', label: 'Antigravity Pro'}}, 'Antigravity Pro'],
-  [{vendor: 'Antigravity', subscription: {provider: 'agy', plan: 'Antigravity Starter Quota', label: 'Antigravity Free'}}, 'Antigravity Free'],
+  [{vendor: 'Antigravity', subscription: {provider: 'antigravity', plan: 'Google AI Pro', label: 'Antigravity Pro'}}, 'Antigravity Pro'],
+  [{vendor: 'Antigravity', subscription: {provider: 'antigravity', plan: 'Antigravity Starter Quota', label: 'Antigravity Free'}}, 'Antigravity Free'],
 ];
 const bad = cases.filter(([panel, title]) => quotaDisplayTitle(panel) !== title);
 console.log(JSON.stringify(bad.map(([panel, title]) => [quotaDisplayTitle(panel), title])));
@@ -166,13 +166,12 @@ def test_each_agy_login_draws_both_buckets_and_hides_orca(tmp_path):
     by = {panel["vendor"]: panel for panel in payload["panels"]}
     other = f"Gemini · {PLUS}"
     other_agy = f"Antigravity · {PLUS}"
-    assert other in by and "Antigravity" in by and other_agy in by
+    assert "Gemini" in by and other in by
+    assert "Antigravity" not in by and other_agy not in by
     assert all(panel["provider"] != "antigravity" for panel in payload["panels"])
     expectations = {
         "Gemini": ("Gemini Pro", ["Gemini week", "Gemini 5h"]),
-        "Antigravity": ("Antigravity Pro", ["Claude+GPT week", "Claude+GPT 5h"]),
         other: ("Gemini Plus", [f"Gemini week · {PLUS}", f"Gemini 5h · {PLUS}"]),
-        other_agy: ("Antigravity Plus", [f"Claude+GPT week · {PLUS}", f"Claude+GPT 5h · {PLUS}"]),
     }
     for vendor, (title, labels) in expectations.items():
         panel = by[vendor]
@@ -181,8 +180,7 @@ def test_each_agy_login_draws_both_buckets_and_hides_orca(tmp_path):
         assert [series["label"] for series in panel["series"]] == labels
     colors = {series["label"]: series["color"] for series in by["Gemini"]["series"]}
     assert colors["Gemini week"] == COLORS["Gemini week"]
-    agy_colors = {series["label"]: series["color"] for series in by["Antigravity"]["series"]}
-    assert agy_colors["Claude+GPT week"] == "#2E9C93"
+    assert all("Claude+GPT" not in s["label"] for p in payload["panels"] for s in p.get("series", []))
     assert "antigravity" in by["Gemini"]["distinguish"]
     reset_account_registry()
 
@@ -221,14 +219,15 @@ def test_cli_table_shows_both_buckets_and_drops_orca(tmp_path):
     samples = _both_buckets(tmp_path)
     rows = table_rows(full=False, path=samples)
     agy = [row for row in rows if row.provider == "agy"]
-    assert {row.title for row in agy} == set(DRAWN)
-    assert {row.window for row in agy} == {
-        "5h_gemini_pro", "week_gemini_pro", "5h_opus", "week_opus",
-    }
+    assert {row.title for row in agy} == {"Gemini week"}
+    assert {row.window for row in agy} == {"week_gemini_pro"}
     assert all(row.provider != "antigravity" for row in rows)
     full = table_rows(full=True, path=samples)
     assert all(row.provider != "antigravity" for row in full)
     assert any(row.title == "Gemini Flash week" for row in full)
+    assert {row.window for row in full if row.provider == "agy"} == {
+        "5h_gemini_pro", "week_gemini_pro", "5h_gemini_flash", "week_gemini_flash",
+    }
 
 
 def test_verdicts_drop_orca_only_when_agy_is_ok(tmp_path):
@@ -245,11 +244,7 @@ def test_verdicts_drop_orca_only_when_agy_is_ok(tmp_path):
 
 
 def test_plan_utilisation_averages_both_agy_week_buckets(tmp_path):
-    """Gemini week and Claude+GPT week each take half the allocation.
-
-    20% and 50% used then average to 35%. A renewal's lost value is split
-    the same way. The 5h buckets stay out of the plan figure.
-    """
+    """Gemini week receives 100% of the Google plan; Claude+GPT rows are excluded."""
     pytest.importorskip("pandas")
     from ai_quotas.plots.generate import generate_plots
     from ai_quotas.plots.prep import reset_account_registry, window_usd_value
@@ -275,63 +270,33 @@ def test_plan_utilisation_averages_both_agy_week_buckets(tmp_path):
 
     try:
         samples = _write(tmp_path, login(PRO, "Google AI Pro", True) + login(PLUS, "Google AI Plus", False))
+        out = tmp_path / "plots"
         payload = json.loads(generate_plots(
-            samples=samples, out_dir=tmp_path / "plots", engines=(),
+            samples=samples, out_dir=out, engines=(),
         )["panels"].read_text(encoding="utf-8"))
         by = {panel["vendor"]: panel for panel in payload["panels"]}
+        assert "Antigravity" not in by and f"Antigravity · {PLUS}" not in by
+        assert "Antigravity:" not in (out / "money.txt").read_text(encoding="utf-8")
         full = window_usd_value("Gemini week", "Gemini", plan="Google AI Pro", config={})[0]
         gemini = by["Gemini"]
-        agy = by["Antigravity"]
         g_active = [period for period in gemini["usage_periods"] if period["active"]]
-        a_active = [period for period in agy["usage_periods"] if period["active"]]
         assert [period["used_pct"] for period in g_active] == [20.0]
-        assert [period["used_pct"] for period in a_active] == [50.0]
-        assert g_active[0]["allocation_usd"] == pytest.approx(full / 2, rel=1e-2)
-        assert a_active[0]["allocation_usd"] == pytest.approx(full / 2, rel=1e-2)
-        active = g_active + a_active
-        weighted = sum(period["used_pct"] / 100 * period["allocation_usd"] for period in active)
-        budget = sum(period["allocation_usd"] for period in active)
-        assert weighted / budget * 100 == pytest.approx(35.0)
-        assert budget == pytest.approx(full, rel=1e-2)
+        assert g_active[0]["allocation_usd"] == pytest.approx(full, rel=1e-2)
 
         g_closed = [period for period in gemini["usage_periods"] if not period["active"]]
-        a_closed = [period for period in agy["usage_periods"] if not period["active"]]
         assert [period["used_pct"] for period in g_closed] == [80.0]
-        assert [period["used_pct"] for period in a_closed] == [40.0]
         g_loss = [event for event in gemini["underutilised"]["events"] if event["kind"] == "quota_reset"]
-        a_loss = [event for event in agy["underutilised"]["events"] if event["kind"] == "quota_reset"]
-        assert len(g_loss) == 1 and len(a_loss) == 1
-        assert g_loss[0]["usd"] == pytest.approx(round(round(20.0 / 100 * full, 4) * 0.5, 4))
-        assert a_loss[0]["usd"] == pytest.approx(round(round(60.0 / 100 * full, 4) * 0.5, 4))
-        # The on-chart pill uses that same half. The full window must not
-        # print a second, larger dollar for the same reset.
-        for panel, event in ((gemini, g_loss[0]), (agy, a_loss[0])):
-            marks = [mark for mark in panel["resets"] if mark["kind"] == "burn"]
-            assert len(marks) == 1
-            mark = marks[0]
-            half = event["usd"]
-            whole = half * 2
-            if half >= 0.5:
-                assert mark["pill"] == f"${half:.0f} unused"
-                assert "half of one plan" in mark["tooltip"]
-            else:
-                assert not mark["pill"].startswith("$")
-            if f"${whole:.0f}" != f"${half:.0f}":
-                assert f"${whole:.0f}" not in mark["pill"]
-                assert f"${whole:.0f}" not in mark["tooltip"]
-            week = next(series for series in panel["series"] if "week" in series["label"] and "5h" not in series["label"])
-            assert week["share"] == 0.5
+        assert len(g_loss) == 1
+        assert g_loss[0]["usd"] == pytest.approx(round(20.0 / 100 * full, 4))
+        week = next(series for series in gemini["series"] if "week" in series["label"] and "5h" not in series["label"])
+        assert week.get("share", 1.0) == 1.0
 
         other = by[f"Gemini · {PLUS}"]
         assert [series["label"] for series in other["series"]] == [f"Gemini week · {PLUS}", f"Gemini 5h · {PLUS}"]
-        other_agy = by[f"Antigravity · {PLUS}"]
         other_active = [period for period in other["usage_periods"] if period["active"]]
-        other_agy_active = [period for period in other_agy["usage_periods"] if period["active"]]
         assert [period["used_pct"] for period in other_active] == [20.0]
-        assert [period["used_pct"] for period in other_agy_active] == [50.0]
         plus = window_usd_value("Gemini week", "Gemini", plan="Google AI Plus", config={})[0]
-        assert other_active[0]["allocation_usd"] == pytest.approx(plus / 2, rel=1e-2)
-        assert other_agy_active[0]["allocation_usd"] == pytest.approx(plus / 2, rel=1e-2)
+        assert other_active[0]["allocation_usd"] == pytest.approx(plus, rel=1e-2)
     finally:
         reset_account_registry()
 
@@ -342,5 +307,5 @@ def test_other_login_line_lists_only_the_two_buckets(tmp_path):
     lines = account_source_lines(_both_buckets(tmp_path), ["agy"])
     other = next(line for line in lines if PLUS in line)
     assert "Gemini week 88% left" in other
-    assert "Claude+GPT week 60% left" in other
+    assert "Claude+GPT" not in other
     assert "flash" not in other and "sonnet" not in other and "worst" not in other

@@ -36,8 +36,20 @@ function createLivePoller(opts) {
       return r.json();
     });
   }
+  function canUseGz(url) {
+    if (typeof location === 'undefined' || typeof DecompressionStream !== 'function' || typeof Response !== 'function') return false;
+    return /\.json$/i.test(String(url || ''));
+  }
+  function getDataJson(url, initial) {
+    if (!canUseGz(url)) return getJson(url);
+    var reqOpts = initial ? { mode: 'cors', credentials: 'same-origin' } : { cache: 'no-cache' };
+    return fetchImpl(url + '.gz', reqOpts).then(function (r) {
+      if (!r.ok || !r.body) return getJson(url);
+      return new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).json();
+    }).catch(function () { return getJson(url); });
+  }
   function loadData(initial) {
-    return getJson(opts.dataUrl).then(function (d) {
+    return getDataJson(opts.dataUrl, initial).then(function (d) {
       if (d.__missing) throw new Error(opts.dataUrl + ' missing');
       if (shellOutdated(opts.shellVersion, d)) outdated = true;
       opts.onData(d, { initial: initial });

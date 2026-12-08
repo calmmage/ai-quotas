@@ -28,12 +28,20 @@ def native_user_agent() -> str:
     return f"antigravity/cli/{match[0]} ({platform.system().lower()}; {platform.machine().lower()})"
 
 
+def _claude_gpt_group(group: dict) -> bool:
+    blob = " ".join(
+        str(group.get(k) or "")
+        for k in ("displayName", "description", "groupName", "name", "modelId")
+    ).lower()
+    return any(x in blob for x in ("claude", "gpt", "opus", "sonnet")) and "gemini" not in blob
+
+
 def quota_groups(payload: dict) -> list[dict]:
     wrapped = payload.get("quotaSummary")
     source = wrapped if isinstance(wrapped, dict) else payload
     groups = source.get("groups")
     if isinstance(groups, list):
-        return [g for g in groups if isinstance(g, dict)]
+        return [g for g in groups if isinstance(g, dict) and not _claude_gpt_group(g)]
     # Some summaries put bucket IDs directly at the top level.
     buckets = source.get("buckets") or []
     grouped = {}
@@ -41,7 +49,12 @@ def quota_groups(payload: dict) -> list[dict]:
         if not isinstance(bucket, dict):
             continue
         key = str(bucket.get("bucketId") or "").lower()
-        name = "Gemini 4 Argon" if "argon" in key else "Gemini Models" if "gemini" in key else "Claude and GPT models"
+        if "argon" in key:
+            name = "Gemini 4 Argon"
+        elif "gemini" in key:
+            name = "Gemini Models"
+        else:
+            continue
         grouped.setdefault(name, []).append(bucket)
     return [dict(displayName=name, buckets=values) for name, values in grouped.items()]
 
@@ -55,10 +68,69 @@ def summary_has_gemini(payload: dict) -> bool:
                and not _argon_group(g) for g in quota_groups(payload))
 
 
+def _bucket_key(bucket: dict) -> str:
+    for field in ("bucketId", "window", "displayName"):
+        val = bucket.get(field)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    return ""
+
+
+def _numeric_fraction(bucket: dict) -> float | None:
+    frac = bucket.get("remainingFraction")
+    if isinstance(frac, (float, int)) and math.isfinite(frac):
+        return float(frac)
+    return None
+
+
+def _pick_bucket(existing: dict, incoming: dict) -> dict:
+    """Keep whichever endpoint reports real usage (lower remainingFraction).
+
+    Antigravity CLI 1.5+ consumes quota on daily-cloudcode-pa while prod
+    cloudcode-pa stays at remainingFraction=1.0; prod can hold groups or
+    usage that daily omits. Taking the lower remainingFraction never lets
+    an idle endpoint mask active consumption on the other.
+    """
+    a, b = _numeric_fraction(existing), _numeric_fraction(incoming)
+    if a is None and b is not None:
+        return incoming
+    if b is None and a is not None:
+        return existing
+    if a is not None and b is not None:
+        if b < a:
+            return incoming
+        if a < b:
+            return existing
+    # Equal remainingFraction: prefer an earlier resetTime (an active started
+    # window rather than a sliding "now + 7d / + 5h" untouched window).
+    ra, rb = existing.get("resetTime"), incoming.get("resetTime")
+    if isinstance(ra, str) and isinstance(rb, str) and rb < ra:
+        return incoming
+    return existing
+
+
+def _merge_summary_group(existing: dict | None, incoming: dict) -> dict:
+    if existing is None:
+        return incoming
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    for src in (existing, incoming):
+        for bucket in src.get("buckets") or []:
+            if not isinstance(bucket, dict):
+                continue
+            key = _bucket_key(bucket)
+            if key not in merged:
+                merged[key] = bucket
+                order.append(key)
+            else:
+                merged[key] = _pick_bucket(merged[key], bucket)
+    return {**existing, "buckets": [merged[k] for k in order]}
+
+
 def fetch_complete_quota(token, *, load, fetch, summary_urls, quota_urls) -> dict:
-    """Prefer production and keep trying after a partial successful response."""
+    """Query summary endpoints and merge groups without letting an idle 100% hide real burn."""
     project, plan = load(token)
-    errors, partial = [], {}
+    errors, partial, saw_summary = [], {}, False
     attempts = [summary_urls] if isinstance(summary_urls, str) else [[url] for url in sorted(
         summary_urls, key=lambda url: not url.startswith("https://cloudcode-pa.googleapis.com/"))]
     for body in ([{"project": project}, {}] if project else [{}]):
@@ -67,12 +139,14 @@ def fetch_complete_quota(token, *, load, fetch, summary_urls, quota_urls) -> dic
             errors.extend(failed)
             if payload is None:
                 continue
+            saw_summary = True
             for group in quota_groups(payload):
-                partial.setdefault(str(group.get("displayName")), group)
-            combined = {"groups": list(partial.values()), "_agy_plan": plan}
-            if summary_has_gemini(combined):
-                return combined
-    if partial:
+                name = str(group.get("displayName"))
+                partial[name] = _merge_summary_group(partial.get(name), group)
+        combined = {"groups": list(partial.values()), "_agy_plan": plan}
+        if summary_has_gemini(combined):
+            return combined
+    if partial or saw_summary:
         legacy, _ = fetch(quota_urls, token, {})
         return {"groups": list(partial.values()), "_agy_plan": plan,
                 "_gemini_fallback": {**(legacy or {}), "_agy_plan": plan}}
@@ -86,7 +160,8 @@ def complete_quota_rows(ts, payload, *, summary_parser, bucket_parser) -> list[d
     if ("groups" in payload or "quotaSummary" in payload
             or any(isinstance(b, dict) and b.get("bucketId") for b in payload.get("buckets", []) or [])):
         groups = quota_groups(payload)
-        rows = summary_parser(ts, {**payload, "groups": [g for g in groups if not _argon_group(g)],
+        non_argon = [g for g in groups if not _argon_group(g) and not _claude_gpt_group(g)]
+        rows = summary_parser(ts, {**payload, "groups": non_argon,
                                   "quotaSummary": None})
         for group in groups:
             if not _argon_group(group):

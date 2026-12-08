@@ -5,7 +5,7 @@ Rules (Petr 11 Aug 2026):
 - One plot per vendor always (Claude / Codex / Grok / Gemini).
   Grok Bot is not a separate entity: its pool is the Grok quota (Petr,
   19 Oct 2026), so it is neither sampled nor drawn.
-  Gemini week/5h is the Gemini row. Claude+GPT week/5h is the Antigravity row.
+  Gemini week/5h is the Gemini row. Antigravity's Claude+GPT bucket is excluded.
 - Reset = a used% drop that clears the noise floor, or a published deadline
   this sample crossed when the next deadline opened. A 1–2 point wiggle that
   is not on that date stays noise.
@@ -13,13 +13,12 @@ Rules (Petr 11 Aug 2026):
   within 3h — drop those samples (Petr 07 Sep 2026).
 - Y axis for plots = % remaining = 100 - used.
 - Colors match ai-quotas family: Claude orange, Codex blue, Grok green, Gemini purple.
-  Antigravity's Claude+GPT bucket is teal, on its own Antigravity panel.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -30,6 +29,7 @@ from ai_quotas.accounts import (
 from ai_quotas.core import load_samples, orca_antigravity_hidden, without_orca_antigravity
 from ai_quotas.paths import data_dir, database_path, samples_path
 from ai_quotas.reset_credits import credit_states, parse_ts as parse_credit_ts, summarize as summarize_credits
+from ai_quotas.spend_profiles import is_agy_excluded_model
 from ai_quotas.storage import load_reset_credits
 from ai_quotas import subscriptions
 
@@ -48,8 +48,6 @@ KEEP_WINDOWS = {
         "5h_gemini_pro",
         "week_gemini_argon",
         "5h_gemini_argon",
-        "week_opus",
-        "5h_opus",
     },
     "openrouter": {"credits", "free_daily"},
     "kimi": {"week"},
@@ -71,8 +69,6 @@ LABELS = {
     "agy/5h_gemini_pro": "Gemini 5h",
     "agy/week_gemini_argon": "Argon week",
     "agy/5h_gemini_argon": "Argon 5h",
-    "agy/week_opus": "Claude+GPT week",
-    "agy/5h_opus": "Claude+GPT 5h",
     "openrouter/credits": "OpenRouter",
     "openrouter/free_daily": "OpenRouter free",
     "kimi/week": "Kimi week",
@@ -95,8 +91,6 @@ VENDOR_OF = {
     "Gemini 5h": "Gemini",
     "Argon week": "Gemini",
     "Argon 5h": "Gemini",
-    "Claude+GPT week": "Antigravity",
-    "Claude+GPT 5h": "Antigravity",
     "OpenRouter": "OpenRouter",
     "OpenRouter free": "OpenRouter",
     "Kimi week": "Kimi",
@@ -125,8 +119,6 @@ COLORS = {
     "Gemini 5h": "#C9A0DC",
     "Argon week": "#D6336C",
     "Argon 5h": "#D67999",
-    "Claude+GPT week": "#2E9C93",
-    "Claude+GPT 5h": "#7FCFC9",
     "OpenRouter": "#8B8F98",
     "OpenRouter free": "#A8ABB3",
     "Kimi week": "#C45C26",
@@ -256,8 +248,6 @@ WINDOW_HOURS = {
     "Gemini 5h": 5,
     "Argon week": 7 * 24,
     "Argon 5h": 5,
-    "Claude+GPT week": 7 * 24,
-    "Claude+GPT 5h": 5,
     "OpenRouter": HOURS_PER_MONTH,
     "OpenRouter free": 24,
     "Kimi week": 7 * 24,
@@ -966,12 +956,7 @@ def window_usd_value(
     """Return (full_window_usd, expected_hours); unpriced windows return zero."""
     hours = float(WINDOW_HOURS.get(series, 7 * 24))
     base = base_vendor(vendor)
-    series_base = ACCOUNT_SERIES_BASE.get(series, series)
     provider_key = PROVIDER_VENDOR.get(base, base.lower())
-    # Claude+GPT is the paid agy bucket. Pricing it as provider "antigravity"
-    # would show $0 next to a Gemini row for the same Google plan.
-    if base == "Antigravity" and str(series_base).startswith("Claude+GPT"):
-        provider_key = "agy"
     subscription = subscriptions.resolve(provider_key, reported_plan(plan), config)
     usd = subscriptions.allocation_value(subscription, hours) if is_priced_series(series) else None
     return usd or 0.0, hours
@@ -1500,6 +1485,10 @@ def load_credit_events(
     events: list[CreditEvent] = []
     config = subscriptions.load_config()
     for st in credit_states(rows, now=now):
+        # A model-only refill has no known value as a full weekly allocation.
+        # These grants remain visible in the account's browser inventory.
+        if st["provider"] == "claude" and st.get("scope") == "week_fable":
+            continue
         vendor = panel_vendor or PROVIDER_VENDOR.get(st["provider"], st["provider"].title())
         series = PRIMARY_SERIES.get(vendor)
         ended = parse_credit_ts(st.get("ended_at"))
@@ -1682,18 +1671,15 @@ def series_order_for_vendor(df: pd.DataFrame, vendor: str) -> list[str]:
 
 # The series whose burn marks and $ a vendor follows. Explicit rather than
 # derived: "longest window" would pick Grok month over Grok week. Gemini's
-# primary stays the Gemini week bucket. Antigravity's primary is the Orca week;
-# money_series switches to Claude+GPT week when that bucket is the row.
+# primary stays the Gemini week bucket. Antigravity's primary is the Orca week.
 def money_series(vendor: str, resets: list[ResetEvent]) -> str:
-    """Primary priced series, or the Claude+GPT week when that is the Antigravity row."""
+    """Primary priced series for ``vendor``."""
     pref = PRIMARY_SERIES.get(vendor, "")
     names = {r.series for r in resets if r.vendor == vendor}
     if pref in names:
         return pref
-    if vendor == "Antigravity":
-        for candidate in ("Claude+GPT week", "Antigravity week"):
-            if candidate in names:
-                return candidate
+    if vendor == "Antigravity" and "Antigravity week" in names:
+        return "Antigravity week"
     return pref
 
 
@@ -1815,6 +1801,8 @@ def primary_series_for_vendor(df: pd.DataFrame, vendor: str) -> str | None:
     pref = PRIMARY_SERIES.get(vendor)
     if pref in order:
         return pref
+    if base_vendor(vendor) == "Claude":
+        return None  # A scoped model curve cannot stand in for the account week.
     # Fallback: longest real subscription window, LABELS order breaking ties.
     subs = [s for s in order if WINDOW_HOURS.get(s, 0) >= MONEY_MIN_WINDOW_HOURS]
     pool = subs or order
@@ -1881,34 +1869,124 @@ def _spend_epoch(row: dict) -> float | None:
         return None
 
 
-class SpendIndex:
-    """Spend totals grouped by provider, parsed once per regeneration.
+_SpendEntry = tuple[
+    float,
+    str | None,
+    int | None,
+    int,
+    int,
+    int,
+    int,
+    float | None,
+    float | None,
+    int | None,
+    str | None,
+]
 
-    ``daily_spend_for_vendor`` and ``tokens_per_percent`` used to walk every
-    turn, and parse its timestamp, once per vendor. A production database has
-    hundreds of thousands of turns, so that walk dominated plot generation.
+
+def _opt_int(val) -> int | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return int(val)
+    return None
+
+
+def _opt_float(val) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
+def _spend_providers_for(vendor: str) -> tuple[str, ...]:
+    base = base_vendor(vendor)
+    if base in ("Gemini", "Antigravity"):
+        return ("agy", "gemini")
+    single = VENDOR_SPEND_PROVIDER.get(base)
+    return (single,) if single else ()
+
+
+class SpendIndex:
+    """Spend totals grouped by provider and account, parsed once per regeneration.
+
+    ``daily_spend_for_vendor`` and ``calibrate_panel_tokens`` index turns by
+    ``(provider, account)`` so secondary accounts never collide with primary
+    spend while legacy null-account turns still map to the primary account.
     """
 
     def __init__(self, rows: list[dict]):
-        grouped: dict[str, list[tuple[float, int | None, float | None]]] = {}
+        grouped: dict[str, list[_SpendEntry]] = {}
+        by_acct: dict[tuple[str, str | None], list[_SpendEntry]] = {}
         for row in rows:
             provider = row.get("provider")
             if not isinstance(provider, str):
                 continue
+            if provider in ("agy", "gemini") and is_agy_excluded_model(row.get("model")):
+                continue
             epoch = _spend_epoch(row)
             if epoch is None:
                 continue
-            tok = row.get("total_tokens")
-            cost = row.get("cost_usd")
-            grouped.setdefault(provider, []).append((
+            raw_acct = row.get("account")
+            acct = raw_acct.strip().lower() if isinstance(raw_acct, str) and raw_acct.strip() else None
+            tok = _opt_int(row.get("total_tokens"))
+            uncached = _opt_int(row.get("uncached_input_tokens"))
+            cached = _opt_int(row.get("cached_tokens")) or 0
+            cw = _opt_int(row.get("cache_write_tokens")) or 0
+            out_tok = _opt_int(row.get("output_tokens")) or 0
+            if uncached is None:
+                inp = _opt_int(row.get("input_tokens"))
+                if inp is not None:
+                    if provider == "claude":
+                        uncached = max(0, inp)
+                        if row.get("cache_write_tokens") is None and tok is not None:
+                            cw = max(0, tok - uncached - cached - out_tok)
+                    else:
+                        uncached = max(0, inp - cached)
+                else:
+                    uncached = max(0, (tok or 0) - cached - cw - out_tok)
+            entry: _SpendEntry = (
                 epoch,
-                int(tok) if isinstance(tok, (int, float)) and not isinstance(tok, bool) else None,
-                float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
-            ))
+                acct,
+                tok,
+                uncached,
+                cw,
+                cached,
+                out_tok,
+                _opt_float(row.get("cost_usd")),
+                _opt_float(row.get("api_equiv_usd")),
+                _opt_int(row.get("flagship_equiv_tokens")),
+                row.get("model") if isinstance(row.get("model"), str) else None,
+            )
+            grouped.setdefault(provider, []).append(entry)
+            by_acct.setdefault((provider, acct), []).append(entry)
         self._by = grouped
+        self._by_acct = by_acct
 
     def for_provider(self, provider: str) -> list[tuple[float, int | None, float | None]]:
-        return self._by.get(provider, [])
+        return [(e[0], e[2], e[7]) for e in self._by.get(provider, [])]
+
+    def for_vendor(
+        self,
+        vendor: str,
+        *,
+        account: str | None = None,
+        is_primary: bool = True,
+    ) -> list[_SpendEntry]:
+        providers = _spend_providers_for(vendor)
+        if not providers:
+            return []
+        norm_acct = account.strip().lower() if isinstance(account, str) and account.strip() else None
+        out: list[_SpendEntry] = []
+        for prov in providers:
+            if norm_acct is None:
+                out.extend(self._by.get(prov, []))
+            elif is_primary:
+                attributed = self._by_acct.get((prov, norm_acct), [])
+                if attributed:
+                    out.extend(attributed)
+                else:
+                    out.extend(self._by_acct.get((prov, None), []))
+            else:
+                out.extend(self._by_acct.get((prov, norm_acct), []))
+        return out
 
 
 def _as_spend_index(spend_rows: list[dict] | SpendIndex) -> SpendIndex:
@@ -1917,33 +1995,46 @@ def _as_spend_index(spend_rows: list[dict] | SpendIndex) -> SpendIndex:
     return SpendIndex(list(spend_rows))
 
 
+def _vendor_account_scope(vendor: str, primaries: dict[str, str | None] | None) -> tuple[str | None, bool]:
+    explicit = ACCOUNT_VENDOR_ACCOUNT.get(vendor)
+    if explicit:
+        return explicit, False
+    providers = _spend_providers_for(vendor)
+    if primaries:
+        for prov in providers:
+            if primaries.get(prov):
+                return primaries[prov], True
+    return None, True
+
+
 def daily_spend_for_vendor(
     spend_rows: list[dict] | SpendIndex,
     vendor: str,
     *,
     days: int = 14,
     now: datetime | None = None,
+    primaries: dict[str, str | None] | None = None,
 ) -> list[dict]:
     """Last ``days`` local-day token/$ totals. Separate grain from the % chart."""
     tz = local_tz()
     now_local = (now or datetime.now(tz)).astimezone(tz)
     today = now_local.date()
     start = today - timedelta(days=days - 1)
-    provider = VENDOR_SPEND_PROVIDER.get(vendor)
     buckets = {
         start + timedelta(days=i): {"tokens": 0, "cost_usd": 0.0, "cost_n": 0}
         for i in range(days)
     }
-    if provider:
+    if _spend_providers_for(vendor):
         index = _as_spend_index(spend_rows)
-        for epoch, tok, cost in index.for_provider(provider):
-            day = datetime.fromtimestamp(epoch, tz).date()
+        acct, is_primary = _vendor_account_scope(vendor, primaries)
+        for entry in index.for_vendor(vendor, account=acct, is_primary=is_primary):
+            day = datetime.fromtimestamp(entry[0], tz).date()
             if day not in buckets:
                 continue
-            if tok is not None:
-                buckets[day]["tokens"] += tok
-            if cost is not None:
-                buckets[day]["cost_usd"] += cost
+            if entry[2] is not None:
+                buckets[day]["tokens"] += entry[2]
+            if entry[7] is not None:
+                buckets[day]["cost_usd"] += entry[7]
                 buckets[day]["cost_n"] += 1
     out: list[dict] = []
     for day in sorted(buckets):
@@ -1959,6 +2050,207 @@ def daily_spend_for_vendor(
     return out
 
 
+def _burn_segments(g: pd.DataFrame, resets: list[ResetEvent], vendor: str, series: str) -> list[tuple[float, float, float]]:
+    """Split recent same-plan samples into ``(t0_epoch, t1_epoch, delta_used_pct)``."""
+    if len(g) < 2:
+        return []
+    tz = g["ts_local"].iloc[0].tzinfo
+    reset_epochs = sorted(
+        (r.at.astimezone(tz) if r.at.tzinfo else r.at.replace(tzinfo=tz)).timestamp()
+        for r in resets
+        if r.vendor == vendor and r.series == series
+    )
+    epochs = [ts.timestamp() for ts in g["ts_local"]]
+    used = [100.0 - float(v) for v in g["remaining_percent"]]
+    segs: list[tuple[float, float, float]] = []
+    seg_start = 0
+    for i in range(1, len(epochs)):
+        crossed_reset = any(epochs[i - 1] < rt <= epochs[i] for rt in reset_epochs)
+        big_drop = (used[i - 1] - used[i]) >= 5.0
+        gap = (epochs[i] - epochs[i - 1]) > 12 * 3600
+        if crossed_reset or big_drop or gap:
+            delta = used[i - 1] - used[seg_start]
+            if delta >= 5.0:
+                segs.append((epochs[seg_start], epochs[i - 1], delta))
+            seg_start = i
+    delta = used[-1] - used[seg_start]
+    if delta >= 5.0:
+        segs.append((epochs[seg_start], epochs[-1], delta))
+    return segs
+
+
+def _sum_spend_window(entries: list[_SpendEntry], t0: float, t1: float, provider: str) -> dict[str, float]:
+    from ai_quotas.token_pricing import score_turn
+
+    raw_tok = uncached = cw = cached = out_tok = flagship = 0
+    api_usd = 0.0
+    for e in entries:
+        if e[0] < t0 or e[0] > t1:
+            continue
+        tok = e[2] or 0
+        if tok <= 0:
+            continue
+        raw_tok += tok
+        uncached += e[3]
+        cw += e[4]
+        cached += e[5]
+        out_tok += e[6]
+        if e[8] is not None and e[9] is not None:
+            api_usd += e[8]
+            flagship += e[9]
+        else:
+            val = score_turn(
+                provider,
+                e[10],
+                uncached_in=e[3],
+                cache_write_5m=e[4],
+                cached_in=e[5],
+                output=e[6],
+                native_cost_usd=e[7],
+            )
+            api_usd += val.api_equiv_usd
+            flagship += val.flagship_equiv_tokens
+    return {
+        "raw": float(raw_tok),
+        "uncached": float(uncached),
+        "cw": float(cw),
+        "cached": float(cached),
+        "out": float(out_tok),
+        "api_usd": api_usd,
+        "flagship": float(flagship),
+    }
+
+
+def _dominant_spend_model(entries: list[_SpendEntry], t0: float, t1: float) -> tuple[str | None, float]:
+    """Return ``(top_model_name, share_of_tokens)`` in ``[t0, t1]``."""
+    by_model: dict[str, float] = {}
+    total = 0.0
+    for e in entries:
+        if e[0] < t0 or e[0] > t1:
+            continue
+        tok = float(e[2] or 0)
+        if tok <= 0:
+            continue
+        total += tok
+        if e[10]:
+            by_model[e[10]] = by_model.get(e[10], 0.0) + tok
+    if not by_model or total <= 0:
+        return None, 0.0
+    top = max(by_model, key=by_model.get)
+    return top, by_model[top] / total
+
+
+def _fmt_seg_iso(ts: float, tz) -> str:
+    return datetime.fromtimestamp(ts, tz).strftime("%Y-%m-%d %H:%M")
+
+
+def calibrate_panel_tokens(
+    df: pd.DataFrame,
+    resets: list[ResetEvent],
+    spend_rows: list[dict] | SpendIndex,
+    vendor: str,
+    series: str | None = None,
+    *,
+    primaries: dict[str, str | None] | None = None,
+    tier_start: date | None = None,
+    group_epoch_plans: bool = False,
+    is_shared: bool = False,
+) -> dict | None:
+    """Empirical per-1% token, flagship-token, and API-$ calibration for one panel."""
+    from ai_quotas.subscription_history import filter_calibration_segments
+    from ai_quotas.token_pricing import flagship_unit_for
+
+    series = series or PRIMARY_SERIES.get(vendor)
+    if not series or is_session_series(series):
+        return None
+    providers = _spend_providers_for(vendor)
+    if not providers:
+        return None
+    g = real_quota_rows(
+        df[(df["vendor"] == vendor) & (df["series"] == series)]
+    ).dropna(subset=["remaining_percent"]).sort_values("ts_local")
+    if len(g) < 2:
+        return None
+    tz = g["ts_local"].iloc[-1].tzinfo
+    cutoff = g["ts_local"].iloc[-1] - timedelta(days=30)
+    if tier_start is not None:
+        epoch_dt = datetime(tier_start.year, tier_start.month, tier_start.day, tzinfo=tz)
+        if epoch_dt > cutoff:
+            cutoff = epoch_dt
+    g = g[g["ts_local"] >= cutoff]
+    if not group_epoch_plans and "plan" in g.columns:
+        plans = g["plan"].dropna()
+        if not plans.empty:
+            current_plan = plans.iloc[-1]
+            g = g[(g["plan"] == current_plan) | g["plan"].isna()]
+    segs = _burn_segments(g, resets, vendor, series)
+    if not segs:
+        return None
+    eff_primaries = primaries if primaries is not None else df.attrs.get("primaries")
+    acct, is_primary = _vendor_account_scope(vendor, eff_primaries)
+    entries = _as_spend_index(spend_rows).for_vendor(vendor, account=acct, is_primary=is_primary)
+    if not entries:
+        return None
+    first_spend_ts = min(e[0] for e in entries)
+    seg_dicts = [
+        {"t0": t0, "t1": t1, "delta_pct": delta, **_sum_spend_window(entries, t0, t1, providers[0])}
+        for t0, t1, delta in segs
+    ]
+    raw_burn = sum(s["delta_pct"] for s in seg_dicts if s["raw"] > 0)
+    raw_api_sum = sum(s["api_usd"] for s in seg_dicts if s["raw"] > 0)
+    raw_rate = round(raw_api_sum / raw_burn, 4) if raw_burn > 0 else None
+    kept, dropped = filter_calibration_segments(
+        seg_dicts, is_shared=is_shared, first_spend_ts=first_spend_ts
+    )
+    totals = {"raw": 0.0, "uncached": 0.0, "cw": 0.0, "cached": 0.0, "out": 0.0, "api_usd": 0.0, "flagship": 0.0}
+    burn_pct = 0.0
+    model_weights: dict[str, float] = {}
+    for seg in kept:
+        burn_pct += seg["delta_pct"]
+        for k in totals:
+            totals[k] += seg[k]
+        dom, share = _dominant_spend_model(entries, seg["t0"], seg["t1"])
+        if dom and share > 0:
+            model_weights[dom] = model_weights.get(dom, 0.0) + seg["raw"] * share
+    if burn_pct < 5.0 or totals["raw"] <= 0:
+        return None
+    raw_total = totals["raw"]
+    dom_model = max(model_weights, key=model_weights.get) if model_weights else None
+    dom_share = round(model_weights[dom_model] / raw_total, 3) if dom_model and raw_total > 0 else 0.0
+    dropped_out = [
+        {
+            "start": _fmt_seg_iso(s["t0"], tz),
+            "end": _fmt_seg_iso(s["t1"], tz),
+            "delta_pct": round(s["delta_pct"], 1),
+            "raw_api_usd_per_pct": s.get("api_usd_per_pct"),
+            "tokens_per_pct": s.get("tokens_per_pct"),
+            "reason": s.get("reason"),
+        }
+        for s in dropped
+        if s.get("reason") != "no_local_spend"
+    ]
+    return {
+        "tokens_per_pct": round(raw_total / burn_pct, 1),
+        "flagship_tokens_per_pct": round(totals["flagship"] / burn_pct, 1),
+        "api_usd_per_pct": round(totals["api_usd"] / burn_pct, 4),
+        "raw_api_usd_per_pct": raw_rate,
+        "flagship_unit": flagship_unit_for(providers[0]),
+        "burn_pct_sampled": round(burn_pct, 1),
+        "segments": len(kept),
+        "outliers_filtered": len(dropped_out),
+        "dropped_segments": dropped_out,
+        "dominant_model": dom_model,
+        "dominant_model_share": dom_share,
+        "cache_share": round(totals["cached"] / raw_total, 4),
+        "breakdown": {
+            "uncached_in": int(totals["uncached"]),
+            "cache_write": int(totals["cw"]),
+            "cached_in": int(totals["cached"]),
+            "output": int(totals["out"]),
+        },
+    }
+
+
 def tokens_per_percent(
     df: pd.DataFrame,
     resets: list[ResetEvent],
@@ -1966,49 +2258,9 @@ def tokens_per_percent(
     vendor: str,
     series: str | None = None,
 ) -> float | None:
-    """TOKEN-GAUGE: tokens observed ÷ Δused% in the current reset period.
-
-    Returns tokens per 1% remaining, or None when Δused% is too small / no spend.
-    """
-    series = series or PRIMARY_SERIES.get(vendor)
-    if not series or is_session_series(series):
-        return None
-    provider = VENDOR_SPEND_PROVIDER.get(vendor)
-    if not provider:
-        return None
-    g = real_quota_rows(
-        df[(df["vendor"] == vendor) & (df["series"] == series)]
-    ).dropna(subset=["remaining_percent"]).sort_values("ts_local")
-    if len(g) < 2:
-        return None
-    last_reset = max(
-        (r.at for r in resets if r.vendor == vendor and r.series == series),
-        default=None,
-    )
-    if last_reset is not None:
-        tz = g["ts_local"].iloc[0].tzinfo
-        lr = last_reset.astimezone(tz) if last_reset.tzinfo else last_reset.replace(tzinfo=tz)
-        g = g[g["ts_local"] >= lr]
-    if len(g) < 2:
-        return None
-    used0 = 100.0 - float(g.iloc[0]["remaining_percent"])
-    used1 = 100.0 - float(g.iloc[-1]["remaining_percent"])
-    delta = used1 - used0
-    if delta < 5.0:
-        return None
-    t0 = g.iloc[0]["ts_local"]
-    t1 = g.iloc[-1]["ts_local"]
-    t0e = t0.timestamp()
-    t1e = t1.timestamp()
-    tok = 0
-    for epoch, n, _cost in _as_spend_index(spend_rows).for_provider(provider):
-        if epoch < t0e or epoch > t1e:
-            continue
-        if n is not None and n > 0:
-            tok += n
-    if tok <= 0:
-        return None
-    return tok / delta
+    """TOKEN-GAUGE: tokens observed ÷ Δused% over recent same-plan burn."""
+    cal = calibrate_panel_tokens(df, resets, spend_rows, vendor, series)
+    return None if cal is None else float(cal["tokens_per_pct"])
 
 
 def annotate_reset_tokens(

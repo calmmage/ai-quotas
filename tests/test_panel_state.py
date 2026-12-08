@@ -87,13 +87,65 @@ def test_series_payload_carries_reset_and_checkout():
 
 def test_generated_shell_inlines_panel_chrome(tmp_path):
     out = tmp_path / "plots"
-    generate_plots(samples=FIXTURE, out_dir=out, engines=("uplot",))
+    generate_plots(samples=FIXTURE, out_dir=out, engines=("uplot", "plotly"))
     html = (out / "10_uplot" / "index.html").read_text(encoding="utf-8")
     assert "function quotaPanelState" in html
+    assert "function quotaDeadZone" in html
+    assert "function drawDeadZone" in html
     assert "Copy fix command" in html
     assert "Check now" in html
     assert "spare-stop" in html
     assert "reset-countdown" in html
+    plotly_html = (out / "03_plotly" / "index.html").read_text(encoding="utf-8")
+    assert "quotaDeadZone(p)" in plotly_html
+
+
+def test_dead_zone_requires_over_4h_missing_and_not_signed_in():
+    now = 1_800_000_000_000  # ms
+    now_s = now / 1000
+    over_4h = now_s - 5 * 3600
+    under_4h = now_s - 3 * 3600
+
+    relogin_panel = {
+        **_panel("claude", "Claude · shared@example.com", sampled=over_4h, remaining=40, resets_at=now_s + 24 * 3600),
+        "source": {"account": "shared@example.com", "relogin": "ai-quotas login claude --name shared",
+                   "failing": "refresh refused (HTTP 400 invalid_grant); needs re-login: `ai-quotas login claude --name shared`"},
+    }
+    expired_panel = {
+        **_panel("claude", "Claude · shared@example.com", sampled=over_4h, remaining=40, resets_at=now_s + 24 * 3600),
+        "source": {"account": "shared@example.com", "failing": "stored token for this login expired 17 Oct 2026 04:14 UTC; not refreshing"},
+    }
+    short_gap_signed_out = {**relogin_panel, "sampled_at": under_4h}
+    asleep_no_error = _panel("claude", "Claude", sampled=over_4h, remaining=40, resets_at=now_s + 24 * 3600)
+    network_error = {
+        **asleep_no_error,
+        "source": {"account": "me@example.com", "failing": "network: nodename nor servname provided"},
+    }
+    timeout_error = {
+        **asleep_no_error,
+        "source": {"account": "me@example.com", "failing": "codexbar timed out after 20.0s"},
+    }
+    service_503 = {
+        **asleep_no_error,
+        "source": {"account": "me@example.com", "failing": "login x@y.com: HTTP Error 503: Service Unavailable (re-run agy.py login)"},
+    }
+    stacked_signed_out = {**relogin_panel, "stacked": True}
+
+    got = _run_js([
+        {"op": "state", "panel": p, "now": now}
+        for p in (relogin_panel, expired_panel, short_gap_signed_out, asleep_no_error,
+                  network_error, timeout_error, service_503, stacked_signed_out)
+    ])
+    assert got[0]["deadZone"] is not None
+    assert got[0]["deadZone"]["start"] == over_4h
+    assert got[0]["deadZone"]["end"] == now_s
+    assert got[1]["deadZone"] is not None
+    assert got[2]["deadZone"] is None  # <= 4h missing -> no false positive
+    assert got[3]["deadZone"] is None  # no auth failure (sleeping laptop)
+    assert got[4]["deadZone"] is None  # offline network error
+    assert got[5]["deadZone"] is None  # CLI timeout
+    assert got[6]["deadZone"] is None  # transient 503
+    assert got[7]["deadZone"] is None  # stacked panel
 
 
 def test_stale_claude_codex_grok_copy_a_troubleshooting_command():
@@ -342,6 +394,14 @@ def test_check_reads_only_the_panels_own_login():
     assert other == "Check failed · no reading for this login"
     assert legacy == "Checked · week 80% remaining"  # rows without accounts: older server
     assert reason == "HTTP 429"
+
+
+def test_check_distinguishes_exhausted_fable_from_the_claude_week():
+    fable = {"provider": "claude", "window": "week_fable", "status": "ok", "used_percent": 100}
+    week = {**fable, "window": "week", "used_percent": 89}
+    assert _run_js([{"op": "summary", "rows": rows, "now": 0, "panel": {}}
+                    for rows in ([fable, week], [fable])]) == [
+        "Checked · Opus 11% · Fable 0% remaining", "Checked · Opus — · Fable 0% remaining"]
 
 
 def test_stale_panel_says_why_and_the_fix_carries_the_error():

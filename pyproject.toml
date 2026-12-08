@@ -23,15 +23,26 @@ classifiers = [
 # Runtime: stdlib only. No third-party runtime dependencies.
 dependencies = []
 
+# The Telegram report's Weekly availability picture (ai_quotas/availability_png.py). A uv default
+# group: `uv run` on this Mac installs it; `pip install ai-quotas` stays stdlib-only and the
+# report goes out without that picture.
+[dependency-groups]
+report = ["pillow>=10.1"]
+
+[tool.uv]
+default-groups = ["report"]
+
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+tui = ["textual>=1.0"]
 plot = [
   "pandas>=2.0",
   "plotly>=5.18",
 ]
-# Convenience: tests + plot stack
+# Convenience: tests + plot + TUI stack
 all = [
   "pytest>=8.0",
+  "textual>=1.0",
   "pandas>=2.0",
   "plotly>=5.18",
 ]

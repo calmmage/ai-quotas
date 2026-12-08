@@ -83,7 +83,7 @@ SCHEDULED_SLACK = timedelta(hours=12)
 CREDIT_MATCH = timedelta(hours=3)
 
 
-def _credit_used_near(credit_rows, provider, account, at):
+def _credit_used_near(credit_rows, provider, account, at, window):
     """Title of a banked reset of this login that stopped being listed near ``at``.
 
     The refill itself confirms the redemption, so this does not wait out
@@ -96,6 +96,8 @@ def _credit_used_near(credit_rows, provider, account, at):
     rows = [r for r in credit_rows if r.get("provider") == provider]
     for state in credit_states(rows, now=at + CREDIT_MATCH + DISAPPEAR_GRACE):
         if state.get("status") != "consumed":
+            continue
+        if state.get("scope") and state["scope"] != window:
             continue
         owner = normalize_account(state.get("account"))
         if owner and account and owner != account:
@@ -177,7 +179,7 @@ def reset_items(samples: list[dict], *, now: datetime, credit_rows: list[dict] |
                     and reset and reset > ts and now-ts <= timedelta(hours=24)):
                 continue
             at = old_reset if crossed else ts
-            credit = _credit_used_near(credit_rows, provider, account, ts) if not crossed else None
+            credit = _credit_used_near(credit_rows, provider, account, ts, window) if not crossed else None
             kind = refresh_kind(old_reset, old_ts, ts, credit)
             if kind != "scheduled":
                 # An early refill must hold on the next reading. One reading at

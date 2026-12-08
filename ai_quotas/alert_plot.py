@@ -24,7 +24,6 @@ COLORS = {
     ("grok", "week"): "#7CB87C",
     ("grok", "month"): "#2E7D4F",
     ("agy", "week_gemini_pro"): "#9B6FC0",
-    ("agy", "week_opus"): "#2E9C93",
     ("muse", "week"): "#1877F2",
 }
 # The windows one app's plot shows; the first is the main one (pace guide).
@@ -32,7 +31,7 @@ PLOT_WINDOWS = {
     "claude": ("week", "week_fable"),
     "codex": ("week",),
     "grok": ("week",),
-    "agy": ("week_gemini_pro", "week_opus"),
+    "agy": ("week_gemini_pro",),
     "muse": ("week",),
 }
 WIDTH, HEIGHT = 800, 340

@@ -23,11 +23,11 @@ from functools import partial
 from importlib.resources import files
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from ai_quotas.notify import hc_interval, heartbeat_due, ping_role
+from ai_quotas.notify import env_or_dotenv, hc_interval, heartbeat_due, ping_role
 from ai_quotas.storage import fingerprint
-from ai_quotas import subscriptions, api_tracking
+from ai_quotas import subscriptions, api_tracking, config, google_billing
 
 # Loopback unless asked: a container hub sets AI_QUOTAS_DASH_HOST=0.0.0.0 and
 # publishes the port on the host's loopback (deploy/docker/compose.example.yaml).
@@ -46,7 +46,8 @@ CHECK_PROVIDERS = ("claude", "codex", "grok")
 # One probe per login per ten minutes, whoever asks. A page view must not
 # hit the vendor again while the last reading is still fresh.
 PROBE_INTERVAL_S = 600.0
-# Checks run one at a time. A page with two stale cards starts two automatic
+# Loopback and local nginx aliases allowed to trigger local browser reset checks.
+LOCAL_RESET_HOSTS = frozenset({"localhost", "127.0.0.1", "home", "quotas", "simple"})
 # checks at once; the second waits for the first instead of failing. Stays
 # under the page's 45 s request timeout.
 SAMPLE_WAIT_S = 30.0
@@ -84,6 +85,55 @@ class DashHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 — stdlib name
         route = self.path.split("?", 1)[0]
+        if route in ("/squares", "/squares/"):
+            from ai_quotas.squares_web import squares_html_bytes
+
+            body = squares_html_bytes()
+            self._cache = "no-store"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if route == "/api/squares":
+            from ai_quotas.paths import database_path
+            from ai_quotas.squares import load_squares_payload
+
+            qs = parse_qs(urlsplit(self.path).query)
+            include_all = qs.get("all", [""])[0] in ("1", "true", "yes")
+            db = getattr(self.server, "samples_path", None) or database_path()
+            payload = load_squares_payload(Path(db), include_all=include_all)
+            self.server.squares_refresh.apply_warnings(payload)
+            payload["can_refresh"] = True
+            payload["refresh_token"] = self.server.settings_token
+            self._json(200, payload)
+            return
+        if route == "/api/ui-events":
+            with self.server.ui_events_lock:
+                events = list(self.server.ui_events)
+            self._json(200, {"events": events})
+            return
+        if route == "/api/google-billing":
+            self._google_billing(save=False)
+            return
+        if route == "/api/reset-check":
+            from ai_quotas.claude_reset_worker import profiles
+
+            account = parse_qs(urlsplit(self.path).query).get("account", [""])[0]
+            if not self._can_check_resets(account):
+                self._json(403, {"error": "Reset checks require a configured account on the local dashboard."})
+                return
+            key = account.lower()
+            with self.server.reset_lock:
+                job = dict(self.server.reset_jobs.get(key, {}))
+                extra = (
+                    {"accounts": list(profiles()), "jobs": {k: dict(v) for k, v in self.server.reset_jobs.items()}}
+                    if key == "all"
+                    else {}
+                )
+            self._json(200, {"token": self.server.settings_token, "job": job, **extra})
+            return
         if route == "/api/tracking":
             try:
                 panels = json.loads((Path(self.directory) / "panels.json").read_text()).get("panels", [])
@@ -269,8 +319,175 @@ class DashHandler(SimpleHTTPRequestHandler):
             self.server.settings_changed.set()
         self._json(200, self._sample_body(provider, rows, cached=not fresh))
 
+    def _can_check_resets(self, account: str) -> bool:
+        from ai_quotas.claude_reset_worker import is_configured, profiles
+
+        # Browser control is available only on the local dashboard and its live database.
+        host = (self.headers.get("Host") or "").partition(":")[0].lower()
+        if not (
+            self.server.reset_checks_enabled
+            and host in self.server.reset_hosts
+            and self.client_address[0] == "127.0.0.1"
+            and isinstance(account, str)
+        ):
+            return False
+        if account.lower() == "all":
+            return bool(profiles())
+        return is_configured(account)
+
+    def _post_reset_check(self):
+        # The configured Mac editor may proxy to loopback with a rewritten Host.
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host", "")
+        allowed_origins = {self.server.reset_editor_origin}
+        if host.partition(":")[0].lower() in LOCAL_RESET_HOSTS:
+            allowed_origins.add(f"http://{host}")
+        if (origin and origin not in allowed_origins) or not secrets.compare_digest(
+                self.headers.get("X-Quota-Token", ""), self.server.settings_token):
+            self._json(403, {"error": "Reload the local dashboard to check resets."})
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get_content_type() != "application/json" or not 0 < size <= 1024:
+                raise ValueError
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict) or set(data) != {"account"}:
+                raise ValueError
+            account = data["account"]
+        except (TypeError, ValueError):
+            self._json(400, {"error": "Expected a Claude account."})
+            return
+        if not self._can_check_resets(account):
+            self._json(403, {"error": "This account has no local reset check."})
+            return
+        account = account.lower()
+        server = self.server
+
+        with server.reset_lock:
+            if not server.reset_jobs.get(account, {}).get("running"):
+                server.reset_jobs[account] = {"running": True}
+                threading.Thread(target=_run_reset_check, args=(server, account),
+                                 name="claude-reset-check", daemon=True).start()
+        self._json(202, {"account": account, "running": True})
+
+    def _google_billing(self, *, save):
+        if save and not self._authorized():
+            self._json(403, {"error": "Reload the dashboard before saving."})
+            return
+        try:
+            account = parse_qs(urlsplit(self.path).query).get("account", [""])[0].lower()
+            panels = json.loads((Path(self.directory) / "panels.json").read_text())["panels"]
+            if not account or not any(p.get("provider") == "agy" and
+                                      (p.get("account") or (p.get("source") or {}).get("account") or "").lower() == account
+                                      for p in panels):
+                raise ValueError("Unknown Google account.")
+            with self.server.settings_lock:
+                if not save:
+                    self._json(200, {"billing": config.google_ai_billing(account),
+                                     "token": self.server.settings_token})
+                    return
+                size = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get_content_type() != "application/json" or not 0 < size <= 8192:
+                    raise ValueError("Expected billing settings as JSON.")
+                data = json.loads(self.rfile.read(size))
+                if not isinstance(data, dict) or "expected" not in data or not isinstance(data.get("billing"), dict):
+                    raise ValueError("Invalid billing settings.")
+                billing = google_billing.save(account, data["expected"], data["billing"])
+            self.server.settings_changed.set()
+            self._json(200, {"saved": True, "billing": billing})
+        except google_billing.BillingConflict as exc:
+            self._json(409, {"error": str(exc)})
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            self._json(400, {"error": str(exc)})
+        except OSError:
+            self._json(503, {"error": "Account billing settings are unavailable."})
+
+    def _post_squares_refresh(self) -> None:
+        if not self._authorized():
+            self._json(403, {"error": "Reload the page before refreshing."})
+            return
+        from ai_quotas.paths import database_path
+
+        qs = parse_qs(urlsplit(self.path).query)
+        include_all = qs.get("all", [""])[0] in ("1", "true", "yes")
+        db = Path(getattr(self.server, "samples_path", None) or database_path())
+        try:
+            payload = self.server.squares_refresh.recheck(db, include_all=include_all)
+        except BlockingIOError:
+            self._json(409, {"error": "Recheck already in progress."})
+            return
+        self.server.settings_changed.set()
+        failed = [f"{sq.get('provider')}/{sq.get('label')}: {sq['recheck_warning']}"
+                  for sq in payload.get("squares", []) if sq.get("recheck_warning")]
+        print(f"{datetime.now().isoformat(timespec='seconds')} squares recheck: "
+              f"{len(payload.get('squares', [])) - len(failed)} ok, {len(failed)} failed"
+              + ("".join(f"\n  ! {line}" for line in failed)), file=sys.stderr, flush=True)
+        payload["can_refresh"] = True
+        payload["refresh_token"] = self.server.settings_token
+        self._json(200, payload)
+
+    def _post_ui_event(self) -> None:
+        origin = self.headers.get("Origin")
+        if origin and urlsplit(origin).netloc != (self.headers.get("Host") or ""):
+            self._json(403, {"error": "Cross-origin UI event rejected."})
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 2048:
+                raise ValueError("Invalid event size")
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise ValueError("Expected JSON object")
+            event = str(data.get("event") or "").strip()[:64]
+            if not event:
+                raise ValueError("Missing event name")
+            target = str(data.get("target") or "").strip()[:120]
+            detail = str(data.get("detail") or "").strip()[:240]
+            ok = bool(data.get("ok", True))
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            stamp = datetime.now().isoformat(timespec="seconds")
+            self._record_ui_event({"ts": stamp, "event": "rejected", "target": "api/ui-event", "detail": str(exc)[:240], "ok": False})
+            self._json(400, {"ok": False, "error": str(exc)})
+            return
+        stamp = datetime.now().isoformat(timespec="seconds")
+        entry = {"ts": stamp, "event": event, "target": target, "detail": detail, "ok": ok}
+        self._record_ui_event(entry)
+        self._json(200, {"ok": True, "logged": True, "event": entry})
+
+    def _record_ui_event(self, entry: dict) -> None:
+        with self.server.ui_events_lock:
+            self.server.ui_events.append(entry)
+            if len(self.server.ui_events) > 100:
+                del self.server.ui_events[:-100]
+            log_path = getattr(self.server, "ui_events_path", None)
+            if log_path:
+                try:
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    with log_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                except OSError:
+                    pass
+        print(
+            f"{entry['ts']} ui-event {entry['event']} target={entry['target'] or '-'} ok={str(entry['ok']).lower()}"
+            + (f" {entry['detail']}" if entry["detail"] else ""),
+            file=sys.stderr,
+            flush=True,
+        )
+
     def do_POST(self):  # noqa: N802
         path = self.path.split("?", 1)[0]
+        if path == "/api/ui-event":
+            self._post_ui_event()
+            return
+        if path == "/api/squares/refresh":
+            self._post_squares_refresh()
+            return
+        if path == "/api/google-billing":
+            self._google_billing(save=True)
+            return
+        if path == "/api/reset-check":
+            self._post_reset_check()
+            return
         if path == "/api/tracking":
             if not self._authorized():
                 self._json(403, {"error": "Reload the local editor before saving"})
@@ -286,7 +503,8 @@ class DashHandler(SimpleHTTPRequestHandler):
                 with self.server.settings_lock:
                     panels = json.loads((Path(self.directory) / "panels.json").read_text()).get("panels", [])
                     known = {(p.get("provider"), p.get("account") or (p.get("source") or {}).get("account")) for p in panels}
-                    api_tracking.record(data, known_accounts=known)
+                    captured = self.headers.get("X-Quota-Observation-Source") == "provider-billing"
+                    api_tracking.record(data, known_accounts=known, source="provider-billing" if captured else "user")
                     tracking = api_tracking.snapshot(panels)
                 self.server.settings_changed.set()
                 self._json(200, {"saved": True, "tracking": tracking})
@@ -348,7 +566,48 @@ class DashHandler(SimpleHTTPRequestHandler):
             self._json(500, {"error": "Could not save subscription settings. Check configuration file permissions."})
 
     def log_message(self, fmt: str, *args) -> None:
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+        stamp = datetime.now().isoformat(timespec="seconds")
+        sys.stderr.write(f"{stamp} {self.address_string()} - {fmt % args}\n")
+
+
+def _run_reset_check(server, account: str) -> None:
+    """Run one reset check in the background; log and publish its result."""
+    from ai_quotas.claude_reset_worker import check, check_all
+
+    if account == "all":
+        try:
+            results = check_all(force=True)
+        except Exception as exc:
+            _log_reset("all", {"status": "error", "error": f"{type(exc).__name__}: {exc}"})
+            results = {}
+        for acct, res in results.items():
+            _log_reset(acct, res)
+        with server.reset_lock:
+            for acct, res in results.items():
+                server.reset_jobs[acct] = {"running": False, "result": res}
+            server.reset_jobs["all"] = {"running": False, "results": results}
+            server.reset_finished = time.monotonic()
+        server.settings_changed.set()
+        return
+    try:
+        result = check(account)
+    except Exception as exc:
+        result = {"account": account, "status": "error", "error": "Reset check failed."}
+        _log_reset(account, {"status": "error", "error": f"{type(exc).__name__}: {exc}"})
+    else:
+        _log_reset(account, result)
+    with server.reset_lock:
+        server.reset_jobs[account] = {"running": False, "result": result}
+        server.reset_finished = time.monotonic()
+    server.settings_changed.set()
+
+
+def _log_reset(account: str, result: dict) -> None:
+    """One line per finished reset check: what was asked, what came back and why."""
+    stamp = datetime.now().isoformat(timespec="seconds")
+    detail = result.get("error") or result.get("checked_at") or ""
+    print(f"{stamp} reset-check {account}: {result.get('status', '?')} {detail}"[:600],
+          file=sys.stderr, flush=True)
 
 
 def _sample_provider(provider: str) -> list:
@@ -389,12 +648,13 @@ iframe{border:0;width:100%;flex:1;min-height:0}
 <script>
 __STALE_JS__
 (function () {
+  var phone = document.documentElement.dataset.view === "phone";
   var night = localStorage.getItem("quota-theme") === "night";
-  document.documentElement.classList.toggle("night", night);
-  document.documentElement.style.background = night ? "#111318" : "#fafafa";
-  document.getElementById("plot").src = night
-    ? "10_uplot/index.html" + location.hash
-    : "03_plotly/index.html" + location.hash;
+  document.documentElement.classList.toggle("night", phone || night);
+  document.documentElement.style.background = phone ? "#0b0e14" : (night ? "#111318" : "#fafafa");
+  document.getElementById("plot").src = phone
+    ? "squares/index.html" + location.hash
+    : (night ? "10_uplot/index.html" + location.hash : "03_plotly/index.html" + location.hash);
   var bar = document.getElementById("stale");
   var meta = document.querySelector('meta[name="generated-at"]');
   var iso = meta ? meta.content : "";
@@ -545,6 +805,22 @@ def _remember_probe(server, provider: str, rows: list) -> None:
         server.probe_rows[key] = group
 
 
+def _load_ui_events(path: Path, limit: int = 100) -> list[dict]:
+    if not path.is_file():
+        return []
+    events: list[dict] = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines()[-limit:]:
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            if isinstance(item, dict) and item.get("event"):
+                events.append(item)
+    except (OSError, ValueError):
+        return []
+    return events[-limit:]
+
+
 def make_server(directory: Path, port: int) -> ThreadingHTTPServer:
     """Bind ``127.0.0.1:port`` (port 0 = ephemeral). Raises OSError on bind failure."""
     handler = partial(DashHandler, directory=str(directory))
@@ -555,6 +831,22 @@ def make_server(directory: Path, port: int) -> ThreadingHTTPServer:
     server.sample_lock = threading.Lock()
     server.sample_wait_s = SAMPLE_WAIT_S
     server.sample_provider = None  # tests inject a probe; None calls the real adapters
+    server.reset_lock = threading.Lock()
+    server.reset_jobs = {}
+    server.reset_finished = float("-inf")
+    server.reset_checks_enabled = False
+    server.reset_hosts = set(LOCAL_RESET_HOSTS)
+    editor = urlsplit(env_or_dotenv("AI_QUOTAS_SETTINGS_URL") or "")
+    server.reset_editor_origin = None
+    if editor.scheme == "https" and editor.hostname:
+        server.reset_hosts.add(editor.hostname)
+        server.reset_editor_origin = f"{editor.scheme}://{editor.netloc}"
+    from ai_quotas.squares_refresh import SquaresRefreshState
+
+    server.squares_refresh = SquaresRefreshState()
+    server.ui_events_lock = threading.Lock()
+    server.ui_events_path = Path(directory).parent / "ui-events.jsonl"
+    server.ui_events = _load_ui_events(server.ui_events_path)
     server.probe_at = {}
     server.probe_rows = {}
     server.probe_now = time.monotonic
@@ -626,12 +918,22 @@ class AfterRegenHook:
             thread.join(timeout)
 
 
-def _stamp(out_dir: Path, interval: float, sampled_at: str | None = None) -> Path:
+def _stamp(
+    out_dir: Path,
+    interval: float,
+    sampled_at: str | None = None,
+    *,
+    samples: Path | None = None,
+    refresh_state=None,
+) -> Path:
     """Freshness stamp: ``meta.json`` first, then ``live.html`` carrying the same
     ``generated_at`` (a mirror never sees a live page newer than its meta).
     Open engine pages see the new ``generated_at`` on their next poll and
     re-fetch ``panels.json``."""
+    from ai_quotas.squares_web import write_squares_static
+
     stamp = utc_stamp()
+    write_squares_static(out_dir, samples, refresh_state=refresh_state)
     write_meta(out_dir, generated_at=stamp, interval=interval, sampled_at=sampled_at)
     live = write_live_page(out_dir, interval=interval, generated_at=stamp)
     return live
@@ -689,6 +991,10 @@ def run_dash(
         print(f"bind failed: {HOST}:{port}: {e}", file=sys.stderr)
         return 1
 
+    from ai_quotas.paths import database_path
+
+    httpd.reset_checks_enabled = Path(samples).resolve() == database_path().resolve()
+    httpd.samples_path = Path(samples)
     actual_port = int(httpd.server_address[1])
     url = f"http://{HOST}:{actual_port}/{LIVE_NAME}"
 
@@ -716,7 +1022,7 @@ def run_dash(
     last_settings = subscriptions.load_config()
     try:
         result = generate_plots(samples=samples, out_dir=dest, engines=engines)
-        _stamp(dest, interval, result.get("sampled_at"))
+        _stamp(dest, interval, result.get("sampled_at"), samples=samples, refresh_state=httpd.squares_refresh)
         print(f"INDEX {result['index']}")
         print(f"URL   {url}")
         sys.stdout.flush()
@@ -756,6 +1062,11 @@ def run_dash(
             _heartbeat()
             now_code = _code_mtime()
             if now_code > code_mtime:
+                # Finish the browser read and deliver it to the polling dashboard.
+                with httpd.reset_lock:
+                    if (any(job.get("running") for job in httpd.reset_jobs.values())
+                            or time.monotonic() - httpd.reset_finished < 6):
+                        continue
                 print("code changed — reexec")
                 sys.stdout.flush()
                 argv = list(getattr(sys, "orig_argv", [sys.executable, *sys.argv]))

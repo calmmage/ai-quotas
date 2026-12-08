@@ -109,10 +109,14 @@ writes.
 
 Vendor "reset your limit" tokens: Codex grants a *Full reset* (redeem when a
 rate limit is hit), Grok grants a *Usage limit reset* (settings → Usage).
-Claude's usage API exposes none (24 Sep 2026: the promotional bucket is null).
-A client-banner grant is re-emitted by the adapter until its expiry, because a
-one-shot row is hidden by the next unavailable probe. Separate grain from
-`quota_samples`; separate table.
+Claude's web usage page lists grants by type, count and expiry. An account-verified
+browser check writes the entire inventory to `reset_credits` in one transaction,
+using `source=claude-web-usage` and the observation time. Grouped grants use stable
+local IDs based on the login, scope, expiry and ordinal. A successful empty
+listing writes `none`. A failed check writes `error` and preserves the last
+complete listing and its timestamp. Once checks begin for a login, its OAuth
+usage ticks cannot change its recorded reset inventory. A browser reading older
+than two hours is stale for quota decisions.
 
 | field | type | notes |
 |---|---|---|
@@ -125,7 +129,7 @@ one-shot row is hidden by the next unavailable probe. Separate grain from
 | `expires_at` | string \| null | ISO-8601 |
 | `status` | string | `available` \| `none` (vendor answered, zero credits) \| `unavailable` (not exposed / offline) \| `error` |
 | `reason` | string \| null | source note or failure reason |
-| `scope` | string \| null | window the reset refills (`week`) |
+| `scope` | string \| null | window the reset refills (`week` or `week_fable` for Claude) |
 
 Adapter rule: `snapshot(ts)` may include these rows next to quota rows; the
 collector splits on `kind` and stores them in `reset_credits`. A vendor that is
@@ -146,15 +150,18 @@ Sources: Codex = codexbar `usage.codexResetCredits`; Grok =
 
 `ai-quotas --json` adds a top-level `reset_credits` block per provider
 (`status`, `reason`, `checked_at`, `available`, `credits[]` with
-`expires_in_hours`, `consumed`, `expired`) and, on each provider's **primary
-window row only**, `remaining_percent`, `reset_credits_available` and
-`remaining_percent_total = remaining + 100 × available`. Plots keep the y-axis
+`expires_in_hours`, `consumed`, `expired`) and, on each provider's primary window
+and Claude's Fable window, `remaining_percent`, `reset_credits_available` and
+`remaining_percent_total = remaining + 100 × available`. The count for a
+window includes only grants that refill that window. Plots keep the y-axis
 at 0–100 and show available credits as a subtitle badge (`1 reset · exp 12 Sep (8d)`),
 never as a 200 % line (Petr, 04 Sep 2026). Expired / used credits are timeline
 pills (`Reset expired` / `Reset used`); `+$N` is used% refilled, `-$N` is leftover
 remaining lost. Full copy is the hover tooltip, not the on-plot label.
 
 ### Money
+
+Claude's model-only Fable grants have no established weekly dollar value and are excluded from money estimates.
 
 Priced against the vendor's primary window value (`MONTHLY_USD` pro-rated):
 expired unused = **−one full window** (the reset would have refilled a whole
@@ -246,9 +253,11 @@ Provider-level gate on a preferred window (week for most; month for grok; credit
 ## Display conventions (human CLI)
 
 - All rates as **percent of quota** (`%/h` for ≤12h windows, `%/d` otherwise)
-- Columns: `quota | used | resets | burn 24h | need rem | burn tot | need avg`
-- Default rows: all `claude` / `codex` / `grok` windows; other providers only with `--full`
-- Soft refresh if newest sample older than 5 minutes; `-r` force; `--no-refresh` skip
+- Default columns: `account | quota | used | left | reset in | age | state`.
+- Immediate saved readings for every account of `claude` / `codex` / `grok`, plus Gemini / Claude+GPT / Argon from private `agy`. No 5h rows in the default table or account footer; history and samplers remain intact.
+- `--full` retains the detailed primary-account table: `quota | used | resets | burn 24h | need rem | burn tot | need avg`, all provider windows and source notes.
+- The table never implicitly collects. Regular samplers update the store; `-r` explicitly fetches first, with progress on stderr. `--no-refresh` stays offline. Empty stores show the fetch command immediately.
+- Each row names its account and source observation age. Stale readings are marked; failed/unavailable or past-reset values never become fresh balances. Reset-credit counts and paid balances remain separate per account.
 - `ai-quotas --json` emits the **display model** (metrics + burn pairs + color enums), not only raw sample rows
 
 ## Session spend schema (`spend_turns`)

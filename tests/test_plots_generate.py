@@ -566,3 +566,42 @@ console.log(JSON.stringify({c, z, tight, min: RANGE_MIN_WINDOW, week}));
     assert out["z"][0] < 0 + 1e-6 or out["z"][0] == 0
     assert out["z"][1] > out["week"]
     assert out["tight"][1] - out["tight"][0] == out["min"]
+
+
+def test_codex_header_retains_only_the_logins_last_complete_listing():
+    from ai_quotas.plots.generate import _codex_inventory
+    from ai_quotas.reset_credits import credit_row, none_row
+
+    account = "shared@example.com"
+    ts = "2026-10-01T12:00:00Z"
+    rows = [credit_row(ts, "codex", account=account, credit_id=cid, title="Full reset")
+            for cid in ("a", "b")]
+    rows.append(none_row("2026-10-02T12:00:00Z", "codex", account="main@example.com"))
+    rows.append(credit_row("2026-10-03T12:00:00Z", "codex", account=account, credit_id=None,
+                           status="error", reason="Login expired"))
+    reading = _codex_inventory(rows, account)
+    assert reading["groups"] == [{"title": "Full reset", "count": 2, "expires_at": None}]
+    assert reading["checked_at"] == ts and reading["error"] == "Login expired"
+    assert _codex_inventory(rows, "main@example.com")["groups"] == []
+    assert _codex_inventory(rows, "unseen@example.com") is None
+
+
+def test_generated_panels_and_shells_include_sanity_check_and_modal(tmp_path: Path, multi_path: Path):
+    import json
+    import re
+
+    from ai_quotas.plots.generate import generate_plots
+
+    out = tmp_path / "plots"
+    res = generate_plots(samples=multi_path, out_dir=out, engines=("plotly", "uplot"))
+    payload = json.loads(res["panels"].read_text(encoding="utf-8"))
+    assert "sanity_check" in payload
+    sc = payload["sanity_check"]
+    assert set(sc) >= {"alerts", "proportions", "billing"}
+    assert all("token_calibration" in p and "sanity_alerts" in p for p in payload["panels"])
+
+    for engine in ("10_uplot", "03_plotly"):
+        html = (out / engine / "index.html").read_text(encoding="utf-8")
+        assert "quotaSanityUpdate" in html
+        assert "quotaOpenSanityModal" in html
+        assert not re.search(r"__[A-Z0-9_]+__", html)

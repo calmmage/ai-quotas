@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_quotas import core
+from ai_quotas import core, reset_check
 from ai_quotas.alerts import (
     apply_dedupe,
     burn_severity,
@@ -18,6 +18,8 @@ from ai_quotas.alerts import (
     run_alerts,
 )
 from ai_quotas.notify import heartbeat_due, ping_healthchecks
+from ai_quotas.reset_credits import credit_row, none_row
+from ai_quotas.storage import load_reset_credits
 
 
 NOW = datetime(2026, 9, 6, 12, 0, tzinfo=timezone.utc)
@@ -66,6 +68,18 @@ def test_burn_severity_is_independent_of_dashboard_verdict():
     assert burn["provider"] == "claude"
     assert burn["severity"] == "WARN"
     assert burn["remaining"] == 20.0
+
+
+def test_claude_pools_share_one_burn_alert_and_dedupe_cycle():
+    week = _verdict("claude", used=80.0, hours_left=80.0, pace_pct=300.0)
+    fable = {"provider": "claude", **_verdict(
+        "claude", window="week_fable", used=95.0, hours_left=80.0, pace_pct=500.0,
+    )}
+    items = items_from_evaluate({"verdicts": {"claude": week}, "windows": [fable]})
+    assert [(item["window"], item["severity"]) for item in items] == [("week_fable", "STOP")]
+    _, _, sent = apply_dedupe(items, {"sent": {}}, now=NOW)
+    main_only = items_from_evaluate({"verdicts": {"claude": {**week, "pace_pct": 500.0}}})
+    assert apply_dedupe(main_only, sent, now=NOW)[0] == []
 
 
 @pytest.mark.parametrize("used,hours_left,pace", [
@@ -128,8 +142,8 @@ def test_burn_uses_window_length_and_skips_non_primary(window, used, hours_left,
     assert burn_severity(row) == expected
 
 
-def test_agy_claude_gpt_bucket_alerts_with_gemini_week():
-    gemini = _verdict("agy", window="week_gemini_pro", used=40.0, hours_left=100.0, pace_pct=10.0)
+def test_agy_claude_gpt_bucket_is_excluded_from_alerts():
+    gemini = _verdict("agy", window="week_gemini_pro", used=95.0, hours_left=20.0, pace_pct=500.0)
     opus = _verdict("agy", window="week_opus", used=95.0, hours_left=20.0, pace_pct=500.0)
     items = items_from_evaluate({
         "verdicts": {"agy": gemini},
@@ -139,7 +153,7 @@ def test_agy_claude_gpt_bucket_alerts_with_gemini_week():
         ],
     })
     burns = [item for item in items if item["kind"] == "burn"]
-    assert [item["window"] for item in burns] == ["week_opus"]
+    assert [(item["provider"], item["window"]) for item in burns] == [("agy", "week_gemini_pro")]
 
 
 def test_reset_soon_high_remaining():
@@ -297,9 +311,9 @@ def test_format_message_contains_both_kinds():
     ]
     msg = format_message(items)
     burn, spare = msg.split("\n\n")
-    assert burn.startswith("burn warning · Claude\n20% left · refresh in 3d 8h\n<blockquote expandable>")
+    assert burn.startswith("<b>burn warning · Claude</b>\n20% left · refresh in 3d 8h\n<blockquote expandable>")
     assert "300% of quota pace" in burn.split("<blockquote")[1]
-    assert spare.startswith("use it before reset · Grok\n64% left · refresh in 20h")
+    assert spare.startswith("<b>use it before reset · Grok</b>\n64% left · refresh in 20h")
 
 
 def test_run_alerts_dry_run_does_not_persist(tmp_path: Path, monkeypatch):
@@ -365,7 +379,7 @@ def test_run_alerts_sender_persists(tmp_path: Path, monkeypatch):
         sender=lambda text: sent.append(text) or "sent",
     )
     assert report["new"] >= 1
-    assert sent and sent[0].startswith("use it before reset · Claude")
+    assert sent and sent[0].startswith("<b>use it before reset · Claude</b>")
     stored = json.loads(state.read_text())
     assert stored["sent"]
     sent.clear()
@@ -469,3 +483,183 @@ def test_cli_alert_dry_run(multi_path: Path, tmp_path: Path, monkeypatch, extra)
     assert proc.returncode == 0, proc.stderr
     assert "alerts firing=" in proc.stdout
     assert "delivery=" in proc.stdout
+
+
+def _reset_series(provider: str, account: str, window: str, *, scheduled: bool) -> list[dict]:
+    old_reset = (NOW - timedelta(minutes=20)) if scheduled else (NOW + timedelta(days=4))
+    new_reset = NOW + timedelta(days=7)
+    return [
+        {
+            "ts": (NOW - timedelta(hours=1)).isoformat(),
+            "observed_at": (NOW - timedelta(hours=1)).isoformat(),
+            "provider": provider,
+            "account": account,
+            "window": window,
+            "status": "ok",
+            "used_percent": 95.0,
+            "resets_at": old_reset.isoformat(),
+        },
+        {
+            "ts": (NOW - timedelta(minutes=15)).isoformat(),
+            "observed_at": (NOW - timedelta(minutes=15)).isoformat(),
+            "provider": provider,
+            "account": account,
+            "window": window,
+            "status": "ok",
+            "used_percent": 1.0,
+            "resets_at": new_reset.isoformat(),
+        },
+        {
+            "ts": NOW.isoformat(),
+            "observed_at": NOW.isoformat(),
+            "provider": provider,
+            "account": account,
+            "window": window,
+            "status": "ok",
+            "used_percent": 4.0,
+            "resets_at": new_reset.isoformat(),
+        },
+    ]
+
+
+def test_run_alerts_triggers_reset_checker_on_manual_and_unexpected(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("AI_QUOTAS_DATA_DIR", str(tmp_path))
+    samples = [
+        *_reset_series("claude", "main@x.com", "week", scheduled=False),
+        *_reset_series("claude", "main@x.com", "week_fable", scheduled=False),
+        *_reset_series("codex", "work@x.com", "week", scheduled=False),
+        *_reset_series("grok", "sched@x.com", "week", scheduled=True),
+    ]
+    credits = [
+        credit_row(
+            (NOW - timedelta(hours=1)).isoformat(),
+            "claude",
+            credit_id="c1",
+            title="Manual Reset",
+            expires_at=(NOW + timedelta(days=30)).isoformat(),
+            scope="week",
+            account="main@x.com",
+        ),
+        none_row((NOW - timedelta(minutes=15)).isoformat(), "claude", account="main@x.com"),
+    ]
+    monkeypatch.setattr("ai_quotas.core.load_samples", lambda *a, **k: samples)
+    monkeypatch.setattr("ai_quotas.alerts.load_reset_credits", lambda *a, **k: credits)
+
+    checks: list[tuple[str, str | None, Path | None]] = []
+
+    def spy_checker(prov: str, acct: str | None, db: Path | None) -> dict:
+        checks.append((prov, acct, db))
+        return {"provider": prov, "account": acct, "status": "ok"}
+
+    # dry_run, send=False, and failed Telegram delivery never trigger reset checks.
+    assert run_alerts(
+        path=tmp_path / "db.sqlite3",
+        state_file=tmp_path / "s1.json",
+        dry_run=True,
+        now=NOW,
+        sender=lambda _: "sent",
+        reset_checker=spy_checker,
+    )["reset_checks"] == []
+    assert run_alerts(
+        path=tmp_path / "db.sqlite3",
+        state_file=tmp_path / "s2.json",
+        send=False,
+        now=NOW,
+        reset_checker=spy_checker,
+    )["reset_checks"] == []
+    assert run_alerts(
+        path=tmp_path / "db.sqlite3",
+        state_file=tmp_path / "s3.json",
+        now=NOW,
+        sender=lambda _: "error:offline",
+        reset_checker=spy_checker,
+    )["reset_checks"] == []
+    assert checks == []
+
+    # Successful delivery triggers once per (provider, account) for manual + unexpected, never scheduled.
+    db_path = tmp_path / "db.sqlite3"
+    rep = run_alerts(
+        path=db_path,
+        state_file=tmp_path / "s4.json",
+        now=NOW,
+        sender=lambda _: "sent",
+        reset_checker=spy_checker,
+    )
+    assert [(p, a) for p, a, _ in checks] == [("claude", "main@x.com"), ("codex", "work@x.com")]
+    assert all(db == db_path for _, _, db in checks)
+    assert len(rep["reset_checks"]) == 2
+
+    # Checker raising must stay fail-open after alert delivery.
+    rep_err = run_alerts(
+        path=db_path,
+        state_file=tmp_path / "s5.json",
+        now=NOW,
+        sender=lambda _: "sent",
+        reset_checker=lambda *_: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    assert len(rep_err["reset_checks"]) == 2
+    assert all(item["status"] == "error" and "boom" in item["error"] for item in rep_err["reset_checks"])
+
+
+def test_trigger_reset_count_check_providers_and_fail_open(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    db = tmp_path / "quota.sqlite3"
+
+    # Claude configured vs unconfigured / missing account
+    monkeypatch.setattr("ai_quotas.claude_reset_worker.is_configured", lambda acct: acct == "main@x.com")
+    seen_claude: list[tuple[str, bool, bool, Path]] = []
+
+    def fake_claude_check(acct: str, *, scheduled: bool = False, force: bool = False, path: Path | None = None):
+        seen_claude.append((acct, scheduled, force, path))
+        return {"status": "ok", "total": 2, "error": None}
+
+    monkeypatch.setattr("ai_quotas.claude_reset_worker.check", fake_claude_check)
+    res_c = reset_check.trigger_reset_count_check("claude", "MAIN@x.com", path=db)
+    assert res_c == {"provider": "claude", "account": "main@x.com", "status": "ok", "remaining": 2, "error": None}
+    assert seen_claude == [("main@x.com", True, True, db)]
+    assert reset_check.trigger_reset_count_check("claude", "other@x.com", path=db)["reason"] == "no_chrome_profile"
+    assert reset_check.trigger_reset_count_check("claude", None, path=db)["reason"] == "no_chrome_profile"
+
+    # Owned Codex + Grok persistence
+    owned_codex = SimpleNamespace(provider="codex", id="codex-work", account="work@x.com", default=False)
+    owned_grok = SimpleNamespace(provider="grok", id="grok-main", account="grok@x.com", default=True)
+    monkeypatch.setattr("ai_quotas.owned.discover", lambda: ([owned_codex, owned_grok], []))
+    monkeypatch.setattr(
+        "ai_quotas.adapters.codex.snapshot_owned",
+        lambda ts, login: [
+            {"provider": "codex", "window": "week", "status": "ok", "used_percent": 1.0},
+            credit_row(ts, "codex", credit_id="cx-1", title="Codex Reset", account=login.account),
+        ],
+    )
+    monkeypatch.setattr(
+        "ai_quotas.adapters.grok.snapshot_owned",
+        lambda ts, login: [credit_row(ts, "grok", credit_id="gx-1", title="Grok Reset", account=login.account)],
+    )
+    res_cx = reset_check.trigger_reset_count_check("codex", "work@x.com", path=db)
+    res_gx = reset_check.trigger_reset_count_check("grok", "grok@x.com", path=db)
+    assert res_cx == {"provider": "codex", "account": "work@x.com", "status": "ok", "source": "owned", "written": 1}
+    assert res_gx == {"provider": "grok", "account": "grok@x.com", "status": "ok", "source": "owned", "written": 1}
+    stored_ids = {r.get("credit_id") for r in load_reset_credits(db)}
+    assert {"cx-1", "gx-1"}.issubset(stored_ids)
+
+    # Borrowed Codex fallback: account mismatch skips, match persists
+    monkeypatch.setattr("ai_quotas.owned.discover", lambda: ([], []))
+    monkeypatch.setattr(
+        "ai_quotas.collector.sample_all_split",
+        lambda ts, providers=None, progress=False: (
+            [],
+            [credit_row(ts, "codex", credit_id="cx-local", title="Local", account="local@x.com")],
+            [],
+        ),
+    )
+    assert reset_check.trigger_reset_count_check("codex", "other@x.com", path=db)["reason"] == "account_not_local"
+    res_b = reset_check.trigger_reset_count_check("codex", "local@x.com", path=db)
+    assert res_b == {"provider": "codex", "account": "local@x.com", "status": "ok", "source": "borrowed", "written": 1}
+    assert any(r.get("credit_id") == "cx-local" for r in load_reset_credits(db))
+
+    # Unsupported provider skips & exceptions fail-open
+    assert reset_check.trigger_reset_count_check("agy", "main@x.com", path=db)["reason"] == "unsupported_provider"
+    monkeypatch.setattr("ai_quotas.owned.discover", lambda: (_ for _ in ()).throw(RuntimeError("probe boom")))
+    err = reset_check.trigger_reset_count_check("codex", "work@x.com", path=db)
+    assert err["status"] == "error" and "probe boom" in err["error"]

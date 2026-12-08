@@ -678,3 +678,42 @@ def test_latest_source_says_why_a_login_went_stale():
     assert latest_source([ok, bad])["failing"].startswith("stored token for this login expired")
     assert latest_source([ok, bad])["ts"] == ok["ts"]  # still the last answer's time
     assert "failing" not in latest_source([bad | {"ts": "2026-10-16T00:00:00+03:00"}, ok])
+
+
+def test_latest_source_ignores_borrowed_failure_near_fresh_owned_ok():
+    from ai_quotas.accounts import latest_source
+
+    t0 = datetime(2026, 11, 22, 14, 50, tzinfo=timezone.utc)
+    owned_ok = _row(t0, 69.0, "owned") | {"login": "claude-shared"}
+    borrowed_bad = _row(t0 + timedelta(minutes=25), 0, "borrowed", status="unavailable") | {
+        "reason": "stored token for this login expired 17 Oct 2026 04:14 UTC; not refreshing",
+    }
+    src = latest_source([owned_ok, borrowed_bad])
+    assert "failing" not in src
+    assert "relogin" not in src
+    # Past 90 minutes with no newer owned ok, the failure surfaces again.
+    stale_bad = borrowed_bad | {"ts": _ts(t0 + timedelta(hours=2))}
+    assert "failing" in latest_source([owned_ok, stale_bad])
+
+
+def test_local_login_ticks_sampler_immediately(monkeypatch, tmp_path):
+    from ai_quotas import login as login_mod
+
+    monkeypatch.setenv("AI_QUOTAS_LOGINS_DIR", str(tmp_path / "logins"))
+
+    def fake_run(cmd, env=None, check=False):
+        staging = Path(env["CLAUDE_CONFIG_DIR"])
+        (staging / ".credentials.json").write_text(json.dumps(_claude_creds(timedelta(hours=5))))
+        (staging / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "shared@example.com"}}))
+        class Done:
+            returncode = 0
+        return Done()
+
+    ticked: list[str] = []
+    monkeypatch.setattr(login_mod, "_binary", lambda provider: "/usr/bin/true")
+    monkeypatch.setattr(login_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(sampler, "tick", lambda login_id, **kw: ticked.append(login_id) or {
+        "ts": _ts(NOW), "login": login_id, "status": "ok", "ok": True, "windows": {"week": 69.0},
+    })
+    assert login_mod.run("claude", "shared") == 0
+    assert ticked == ["claude-shared"]

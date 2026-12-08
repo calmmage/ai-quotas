@@ -248,3 +248,50 @@ sample check, so a dead laptop is noticed too.
 Rows from samplers carry `source: "owned"` and `login: "<provider>-<name>"`.
 Rows from everyday CLI logins carry `source: "borrowed"`. See
 [CONTRACT.md](CONTRACT.md#source-account--device).
+
+### Claude web reset checks on macOS
+
+The hub's existing sample job checks configured Chrome logins on the first sampler tick at least 24 hours after the last attempt, including failures. Set one entry per signed-in profile in the hub's
+`~/.config/ai-quotas/config.toml`, for example:
+
+```toml
+[claude_reset_profiles]
+"me@example.com" = "Default"
+"shared@example.com" = "Profile 4"
+
+[claude_reset_profile_names]
+"Default" = "Petr"
+"Profile 4" = "Shared And Calm"
+```
+
+The reader opens a temporary tab in an existing window and verifies its profile directory. Optional display names narrow the search to matching window titles. The browser reader verifies the
+signed-in Claude email on each check. The Mac needs a logged-in desktop with
+Chrome Automation and Accessibility available to the executing process.
+
+Open an account’s **Resets** detail on the dashboard and choose **Check now**.
+The Mac runs a dedicated local Codex subscription agent from `~/calm` through
+the Calm launcher. The agent invokes the same browser reader used by the daily
+job. Only its validated inventory is written to the existing SQLite
+`reset_credits` history. Attempts serialize across the two entry points.
+Failed checks retain the most recent verified listing and its timestamp.
+To run the same manual check from the project checkout:
+
+```sh
+.venv/bin/python -m ai_quotas.claude_reset_worker me@example.com
+```
+
+On this Mac the installed LaunchAgents run via `uv`. If macOS displays
+“uv wants access to control Google Chrome”, unlock the Mac and choose **Allow**.
+Existing grants remain visible with their last verified time while consent is
+pending. For a previously denied request, open **System Settings → Privacy &
+Security → Automation → uv → Google Chrome**. If the reader separately reports
+an Accessibility denial, run `scripts/setup-claude-reset-access.sh` on the Mac.
+It opens Accessibility settings and selects the installed sampler executable in Finder.
+Add it and enable the switch, then retry **Check Now**. This grants Accessibility
+to processes launched by that executable.
+
+The browser check compares the total on Claude's Usage page with the signed-in
+organization's reset inventory. The same query against the CLI OAuth usage
+endpoint returned an ineligible empty grant list for both main and shared on
+23 November 2026 while Chrome listed four for each. Use the browser observation
+when reconciling the two.

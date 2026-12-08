@@ -103,12 +103,17 @@ def test_partial_summary_fetches_gemini_instead_of_silently_stopping():
     payload = fetch_complete_quota("unused", load=lambda _: (None, "Google AI Pro"),
                                    fetch=fetch, summary_urls="summary", quota_urls="legacy")
     assert calls == ["summary", "legacy"]
+    seen = []
+    def _summary_parser(ts, p):
+        seen.append(p.get("groups"))
+        return []
     rows = complete_quota_rows(NOW.isoformat(), payload,
-        summary_parser=lambda ts, p: [row("week_opus", 51)],
+        summary_parser=_summary_parser,
         bucket_parser=lambda ts, p: [row("5h_gemini_flash", 1)])
+    assert seen in ([], [[]])
     by = {r["window"]: r for r in rows}
     assert by["5h_gemini_flash"]["used_percent"] == 1
-    assert by["week_opus"]["used_percent"] == 51
+    assert "week_opus" not in by
     assert by["week_gemini_pro"]["status"] == "unavailable"
     assert by["week_gemini_pro"]["used_percent"] is None
 

@@ -99,6 +99,26 @@ def _orca_payload() -> dict[str, Any]:
     return data.get("result", data) if isinstance(data.get("result"), dict) else data
 
 
+def _antigravity_weekly_bucket(block: dict) -> dict | None:
+    buckets = block.get("buckets")
+    if not isinstance(buckets, list) or not buckets:
+        weekly = block.get("weekly")
+        return weekly if isinstance(weekly, dict) else None
+    for b in buckets:
+        if not isinstance(b, dict):
+            continue
+        blob = f"{b.get('group') or ''} {b.get('name') or ''}".lower()
+        if "gemini" not in blob:
+            continue
+        try:
+            mins = int(b.get("windowMinutes") or 0)
+        except (TypeError, ValueError):
+            mins = 0
+        if mins >= 1440 or "week" in blob:
+            return b
+    return None
+
+
 def snapshot(ts: str) -> list[dict]:
     """Return quota rows for Orca-tracked extras. Never raises."""
     try:
@@ -125,7 +145,10 @@ def snapshot(ts: str) -> list[dict]:
         block = limits.get(orca_key)
         if not isinstance(block, dict):
             continue
-        weekly = block.get("weekly") if isinstance(block.get("weekly"), dict) else None
+        if orca_key == "antigravity":
+            weekly = _antigravity_weekly_bucket(block)
+        else:
+            weekly = block.get("weekly") if isinstance(block.get("weekly"), dict) else None
         status = str(block.get("status") or "")
         if weekly and weekly.get("usedPercent") is not None and status == "ok":
             try:

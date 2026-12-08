@@ -265,7 +265,7 @@ def test_cli_json_exposes_reset_credits(tmp_path: Path):
     append_reset_credits(db, [rc.credit_row(ts, "codex", credit_id="c1", expires_at=_ts(now + timedelta(days=5)))])
     env = {**os.environ, "AI_QUOTAS_DATABASE": str(db)}
     proc = subprocess.run(
-        [sys.executable, "-m", "ai_quotas", "--json", "--no-refresh"],
+        [sys.executable, "-m", "ai_quotas", "--json", "--full", "--no-refresh"],
         capture_output=True, text=True, env=env, cwd=str(ROOT), timeout=60, check=False,
     )
     assert proc.returncode == 0, proc.stderr

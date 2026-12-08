@@ -79,3 +79,10 @@ deploy/docker/.env
 
 # Captured private quota data in the local design preview
 /docs/mockups/accounts-api-unified.html
+
+# After-build journey reports, preview exports, captured snapshots, and nightshift scratch
+.nightshift/
+/journey/
+/ai_quotas/plots/static/journey/
+/output/
+/docs/walkthroughs/*/

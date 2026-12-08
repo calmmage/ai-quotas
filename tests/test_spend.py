@@ -250,3 +250,154 @@ def test_summarize_windows():
     assert wall["claude"]["cost_usd"] is None
     sessions = session_rollups(rows)
     assert len(sessions) == 2
+
+
+def test_parse_claude_cache_creation_and_codex_uncached_and_agy(tmp_path: Path):
+    from ai_quotas.spend_profiles import parse_agy_transcript
+
+    claude_log = tmp_path / "c.jsonl"
+    _write(
+        claude_log,
+        [
+            {
+                "type": "assistant",
+                "timestamp": "2026-10-01T10:00:00Z",
+                "message": {
+                    "id": "m1",
+                    "model": "claude-opus-4-6",
+                    "usage": {
+                        "input_tokens": 1000,
+                        "cache_creation_input_tokens": 5000,
+                        "cache_read_input_tokens": 20000,
+                        "output_tokens": 500,
+                    },
+                },
+            }
+        ],
+    )
+    c_rows = parse_claude_transcript(claude_log, "s-c", account="alice@example.com")
+    assert len(c_rows) == 1
+    assert c_rows[0]["account"] == "alice@example.com"
+    assert c_rows[0]["uncached_input_tokens"] == 1000
+    assert c_rows[0]["cache_write_tokens"] == 5000
+    assert c_rows[0]["cached_tokens"] == 20000
+    assert c_rows[0]["api_equiv_usd"] > 0
+    assert c_rows[0]["flagship_equiv_tokens"] > 0
+
+    codex_log = tmp_path / "x.jsonl"
+    _write(
+        codex_log,
+        [
+            {"type": "turn_context", "payload": {"model": "gpt-5.4"}},
+            {
+                "timestamp": "2026-10-01T11:00:00Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {"total_tokens": 1500},
+                        "last_token_usage": {
+                            "input_tokens": 1000,
+                            "cached_input_tokens": 800,
+                            "output_tokens": 500,
+                            "total_tokens": 1500,
+                        },
+                    },
+                },
+            },
+        ],
+    )
+    x_rows = parse_codex_rollout(codex_log, "s-x", account="alice@example.com")
+    assert len(x_rows) == 1
+    assert x_rows[0]["model"] == "gpt-5.4"
+    assert x_rows[0]["uncached_input_tokens"] == 200
+    assert x_rows[0]["cached_tokens"] == 800
+
+    agy_log = tmp_path / "transcript.jsonl"
+    _write(
+        agy_log,
+        [
+            {
+                "step_index": 1,
+                "created_at": "2026-10-01T12:00:00Z",
+                "model": "gemini-2.5-pro",
+                "input_tokens": 4000,
+                "cache_read_tokens": 6000,
+                "output_tokens": 300,
+            },
+            {
+                "step_index": 2,
+                "created_at": "2026-10-01T12:01:00Z",
+                "model": "claude-opus-5-5-high",
+                "input_tokens": 5000,
+                "cache_read_tokens": 1000,
+                "output_tokens": 200,
+            },
+            {
+                "step_index": 3,
+                "created_at": "2026-10-01T12:02:00Z",
+                "model": "gpt-oss-120b-medium",
+                "input_tokens": 3000,
+                "cache_read_tokens": 500,
+                "output_tokens": 100,
+            },
+        ],
+    )
+    a_rows = parse_agy_transcript(agy_log, "conv-1", account="alice@example.com")
+    assert len(a_rows) == 1
+    assert a_rows[0]["model"] == "gemini-2.5-pro"
+    assert a_rows[0]["provider"] == "agy"
+    assert a_rows[0]["account"] == "alice@example.com"
+    assert a_rows[0]["uncached_input_tokens"] == 4000
+    assert a_rows[0]["cached_tokens"] == 6000
+    assert a_rows[0]["api_equiv_usd"] > 0
+
+
+def test_partial_reharvest_resumes_skipping_pv2_files(tmp_path: Path, monkeypatch) -> None:
+    from ai_quotas import spend, storage
+
+    db = tmp_path / "quotas.sqlite3"
+    g_root = tmp_path / "grok"
+    for idx in (1, 2):
+        _write(
+            g_root / f"s{idx}" / "updates.jsonl",
+            [
+                {
+                    "timestamp": f"2026-10-0{idx}T12:00:00Z",
+                    "params": {
+                        "sessionId": f"s{idx}",
+                        "update": {
+                            "sessionUpdate": "turn_completed",
+                            "prompt_id": f"p{idx}",
+                            "usage": {
+                                "inputTokens": 1000,
+                                "cachedReadTokens": 800,
+                                "outputTokens": 100,
+                                "totalTokens": 1100,
+                            },
+                        },
+                    },
+                }
+            ],
+        )
+
+    # Simulate timeout right after scanning the first file.
+    calls = {"n": 0}
+    real_monotonic = spend.time.monotonic
+
+    def fake_monotonic():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 10.0
+
+    monkeypatch.setattr(spend.time, "monotonic", fake_monotonic)
+    r1 = spend.harvest(dest=db, grok_root=g_root, max_seconds=1.0, providers=("grok",))
+    assert r1["timed_out"] is True
+    assert r1["scanned_files"] == 1
+
+    # Second pass without timeout must skip the already-pv2 file and scan only the 2nd.
+    monkeypatch.setattr(spend.time, "monotonic", real_monotonic)
+    r2 = spend.harvest(dest=db, grok_root=g_root, providers=("grok",))
+    assert r2["timed_out"] is False
+    assert r2["skipped_unchanged"] == 1
+    assert r2["scanned_files"] == 1
+    assert storage.load_harvest_cursor(db)["parser_version"] == spend.HARVEST_PARSER_VERSION

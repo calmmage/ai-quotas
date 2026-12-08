@@ -8,12 +8,12 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from calendar import monthrange
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from ai_quotas.paths import samples_path as resolve_samples_path
 from ai_quotas.accounts import normalize_account, split_accounts
+from ai_quotas.paths import samples_path as resolve_samples_path
 from ai_quotas.storage import load_samples as load_stored_samples
 from ai_quotas.tiers import HARNESS_SPEC
 
@@ -26,6 +26,10 @@ STOP_HOURS = 24.0
 WARN_PROJECTED = 70.0
 WARN_USED = 60.0
 WARN_HOURS = 48.0
+SHORT_WINDOW_MAX_HOURS = 12.0
+_WEEK_HOURS = 168.0
+EXHAUSTED_USED = 99.5               # shown as 100%: nothing left in the window
+_VERDICT_RANK = {"OK": 0, "WARN": 1, "STOP": 2}
 TREND_24H_LOOKBACK = timedelta(hours=24)
 MIN_BURN_INTERVAL = timedelta(minutes=30)
 QUANTIZED_DELTA_MAX = 1.0
@@ -47,11 +51,27 @@ _RATE_COL = 10
 _NON_QUOTA_WINDOWS = frozenset({
     "overage_credits", "credits_balance", "credit_grant", "unknown", "—",
 })
-# Metrics the provider no longer enforces. Old rows stay in storage but are
-# dropped on load so no dashboard, verdict or alert reads them. Grok month:
-# the API still returns monthlyLimit, but it has been 0/1000 since 11 Aug 2026.
-# Grok Bot = the Grok quota, not its own pool (Petr, 19 Oct 2026).
-RETIRED_WINDOWS = frozenset({("grok", "month"), ("grok-bot", "week")})
+# Metrics the provider no longer enforces or we explicitly exclude. Old rows
+# stay in storage but are dropped on load so no dashboard, verdict or alert
+# reads them. Grok month: the API still returns monthlyLimit, but it has been
+# 0/1000 since 11 Aug 2026. Grok Bot = the Grok quota (Petr, 19 Oct 2026).
+# Antigravity Claude/GPT windows are excluded everywhere (Petr, 8 Dec 2026).
+AGY_CLAUDE_GPT_WINDOWS: frozenset[tuple[str, str]] = frozenset(
+    ("agy", w)
+    for w in (
+        "week_opus",
+        "5h_opus",
+        "week_gpt",
+        "5h_gpt",
+        "week_sonnet",
+        "5h_sonnet",
+        "week_claude",
+        "5h_claude",
+    )
+)
+RETIRED_WINDOWS: frozenset[tuple[str, str]] = (
+    frozenset({("grok", "month"), ("grok-bot", "week")}) | AGY_CLAUDE_GPT_WINDOWS
+)
 RETIRED_PROVIDERS = frozenset({"grok-bot", "grok_bot"})
 
 
@@ -90,17 +110,21 @@ def hours_until(resets_at: str | None, now: datetime) -> float | None:
 
 
 def load_samples(
-    path: str | Path | None = None, *, all_accounts: bool = False
+    path: str | Path | None = None, *, all_accounts: bool = False,
+    latest_only: bool = False, since: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Stored quota rows, retired windows dropped.
 
     By default only each provider's primary account (ai_quotas.accounts), so
     verdicts, alerts and the table never blend two logins into one series.
     ``all_accounts=True`` keeps every login (plots split them per account).
+    ``latest_only=True`` reads a bounded snapshot for the immediate table;
+    omit it for history, trends, alerts and plots.
+    ``since`` reads and filters recent observations for a lightweight trend.
     """
     p = resolve_samples_path(path)
     rows = []
-    for row in load_stored_samples(p):
+    for row in load_stored_samples(p, latest_only=latest_only, since=since):
         if is_retired(row):
             continue
         # Cached provider evidence keeps its collection receipt in storage,
@@ -108,6 +132,10 @@ def load_samples(
         if (row.get("quota_source") in {"codex_rollout", "orca_cache"}
                 and parse_ts(row.get("observed_at")) is not None):
             row = {**row, "collected_at": row.get("ts"), "ts": row["observed_at"]}
+        if since is not None:
+            observed = parse_ts(row.get("ts"))
+            if observed is None or _epoch(observed) < _epoch(since):
+                continue
         rows.append(row)
     rows = merge_sources(rows)
     if all_accounts:
@@ -194,7 +222,7 @@ def latest_ok_by_provider_window(
             continue
         key = (provider, window)
         prev = best_ts.get(key)
-        if prev is None or ts >= prev:
+        if prev is None or _epoch(ts) >= _epoch(prev):
             best[key] = row
             best_ts[key] = ts
     return best
@@ -345,6 +373,7 @@ def trend_from_samples(
 ) -> tuple[float | None, dict[str, Any]]:
     """Short-term %/h from the oldest sample in the same reset cycle."""
     cur_ts = parse_ts(current.get("ts")) or now
+    cur_ts = cur_ts.replace(tzinfo=cur_ts.tzinfo or timezone.utc)
     cur_pct = float(current["used_percent"])
     cur_reset = parse_ts(current.get("resets_at"))
     if cur_reset is not None and cur_reset.tzinfo is None:
@@ -377,6 +406,7 @@ def trend_from_samples(
         ts = parse_ts(row.get("ts"))
         if ts is None:
             continue
+        ts = ts.replace(tzinfo=ts.tzinfo or timezone.utc)
         if ts < cutoff:
             continue
         if ts >= cur_ts:
@@ -600,7 +630,7 @@ def pick_verdict_window(
             return "free_daily", free
 
     week = by_pw.get((provider, "week"))
-    if week is not None:
+    if week is not None or provider == "claude":
         return "week", week
 
     weekish: list[tuple[str, dict[str, Any]]] = [
@@ -692,6 +722,14 @@ def metrics_for_row(
     }
 
 
+def _window_hour_thresholds(window_hours: float | None) -> tuple[float, float]:
+    """Scale weekly STOP/WARN hour gates proportionally for short (e.g. 5h) windows."""
+    if window_hours is not None and 0 < window_hours <= SHORT_WINDOW_MAX_HOURS:
+        scale = window_hours / _WEEK_HOURS
+        return min(STOP_HOURS, STOP_HOURS * scale), min(WARN_HOURS, WARN_HOURS * scale)
+    return STOP_HOURS, WARN_HOURS
+
+
 def verdict_for(
     used_percent: float | None,
     burn_per_hour: float | None,
@@ -699,10 +737,17 @@ def verdict_for(
     hours_left: float | None,
     *,
     runway_hours_24h: float | None = None,
+    window_hours: float | None = None,
 ) -> str:
     """STOP/WARN/OK/UNKNOWN. Null burn never produces a projection-based STOP."""
     if used_percent is None:
         return "UNKNOWN"
+    if hours_left is not None and hours_left <= 0:
+        return "OK"
+    if used_percent >= EXHAUSTED_USED:
+        return "STOP"
+
+    stop_hours, warn_hours = _window_hour_thresholds(window_hours)
 
     if (
         burn_per_hour is not None
@@ -710,7 +755,7 @@ def verdict_for(
         and projected_final >= STOP_PROJECTED
     ):
         return "STOP"
-    if used_percent >= STOP_USED and hours_left is not None and hours_left > STOP_HOURS:
+    if used_percent >= STOP_USED and hours_left is not None and hours_left > stop_hours:
         return "STOP"
     if (
         runway_hours_24h is not None
@@ -725,7 +770,7 @@ def verdict_for(
         and projected_final >= WARN_PROJECTED
     ):
         return "WARN"
-    if used_percent >= WARN_USED and hours_left is not None and hours_left > WARN_HOURS:
+    if used_percent >= WARN_USED and hours_left is not None and hours_left > warn_hours:
         return "WARN"
 
     return "OK"
@@ -766,8 +811,11 @@ def evaluate(
             m["projected_final"],
             m["hours_to_reset"],
             runway_hours_24h=m["runway_hours_24h"],
+            window_hours=m["window_hours"],
         )
         m["verdict"] = cap_verdict(row, m["verdict"])
+        if row.get("individual_cap"):
+            m["individual_cap"] = True  # a rejection, not a pace verdict (pick --explicit)
         windows.append(m)
     windows.extend({"provider": p, "window": w, "used_percent": None,
                     "verdict": "UNKNOWN", "reason": row.get("reason")}
@@ -813,6 +861,7 @@ def evaluate(
             m["projected_final"],
             m["hours_to_reset"],
             runway_hours_24h=m["runway_hours_24h"],
+            window_hours=m["window_hours"],
         )
         v = cap_verdict(row, v)
         verdicts[provider] = {
@@ -874,52 +923,137 @@ def _spawn_windows(
     return out
 
 
+def _matching_5h_names(allow: tuple[str, ...] | None) -> frozenset[str] | None:
+    if allow is None:
+        return None
+    names: set[str] = set()
+    for name in allow:
+        if name == "week":
+            names.add("5h")
+        elif name.startswith("week_"):
+            names.add("5h_" + name[len("week_"):])
+        elif name.startswith("5h"):
+            names.add(name)
+    return frozenset(names)
+
+
+def _is_active_5h(row: dict[str, Any]) -> bool:
+    if row.get("verdict") == "UNKNOWN":
+        return False
+    hrs = row.get("hours_to_reset")
+    return not (hrs is not None and float(hrs) <= 0)
+
+
+def _spawn_5h_windows(
+    windows: list[dict[str, Any]],
+    provider: str,
+    allow: tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Active, known 5h (and 5h_*) rows matching ``allow``."""
+    allowed = _matching_5h_names(allow)
+    out: list[dict[str, Any]] = []
+    for row in windows:
+        if row.get("provider") != provider:
+            continue
+        name = str(row.get("window") or "")
+        if not name.startswith("5h"):
+            continue
+        if allowed is not None and name not in allowed:
+            continue
+        if _is_active_5h(row):
+            out.append(row)
+    return out
+
+
+def _five_hour_summary(active_5h: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not active_5h:
+        return None
+    h5 = max(active_5h, key=lambda w: float(w.get("used_percent") or 0))
+    return {
+        "window": h5.get("window"),
+        "used_percent": h5.get("used_percent"),
+        "verdict": h5.get("verdict"),
+        "hours_to_reset": h5.get("hours_to_reset"),
+    }
+
+
+def _skipped_row(name: str, worst: dict[str, Any]) -> dict[str, Any]:
+    used = worst.get("used_percent")
+    win = worst.get("window")
+    verdict = worst.get("verdict")
+    pct = f" {used}%" if used is not None else ""
+    reason = f"{win} {verdict}{pct}"
+    hrs = worst.get("hours_to_reset")
+    if str(win or "").startswith("5h") and hrs is not None and float(hrs) > 0:
+        reason += f" (resets in {format_duration_hours(float(hrs))})"
+    row: dict[str, Any] = {
+        "harness": name,
+        "verdict": verdict,
+        "window": win,
+        "used_percent": used,
+        "reason": reason,
+    }
+    if str(win or "").startswith("5h") and hrs is not None:
+        row["hours_to_reset"] = hrs
+    return row
+
+
 def pick_harness(
     result: dict[str, Any],
     *,
     candidates: tuple[str, ...] | list[str] = DEFAULT_PICK_CANDIDATES,
     prefer: str | None = None,
+    explicit: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
-    """Choose a spawn harness that is not STOP/WARN on any week/month window.
+    """Choose a spawn harness that is not STOP/WARN on any week/month or active 5h window.
 
     Petr, 16 Sep 2026: "make baton to pick the agent who isn't at limit / close to it.
     Grok in this case." WARN counts as close. UNKNOWN is not OK. Prefer is used only
     when that candidate is still OK.
+
+    ``explicit`` names harnesses Petr asked for; they win over the advice unless
+    really over. A result of ``evaluate_accounts`` is judged login by login
+    (see ``_pick_accounts``).
     """
+    if explicit or result.get("accounts") is not None:
+        return _pick_accounts(result, candidates=candidates, prefer=prefer, explicit=explicit)
     windows = list(result.get("windows") or [])
     skipped: list[dict[str, Any]] = []
     ok: list[dict[str, Any]] = []
     for name in candidates:
         provider, allow = HARNESS_SPEC.get(name, (name, None))
         rel = _spawn_windows(windows, provider, allow)
-        if not rel:
+        if not rel or (allow and not set(allow).issubset(w["window"] for w in rel)):
             skipped.append({"harness": name, "verdict": "UNKNOWN", "reason": "no samples"})
             continue
-        bad = [w for w in rel if w.get("verdict") != "OK"]
+        active_5h = _spawn_5h_windows(windows, provider, allow)
+        bad = [w for w in (*rel, *active_5h) if w.get("verdict") != "OK"]
         if bad:
-            worst = max(bad, key=lambda w: {"STOP": 2, "WARN": 1}.get(str(w.get("verdict")), 0))
-            skipped.append({
-                "harness": name,
-                "verdict": worst.get("verdict"),
-                "window": worst.get("window"),
-                "used_percent": worst.get("used_percent"),
-                "reason": "%s %s %s%%" % (
-                    worst.get("window"), worst.get("verdict"), worst.get("used_percent"),
-                ),
-            })
+            worst = max(
+                bad,
+                key=lambda w: (_VERDICT_RANK.get(str(w.get("verdict")), 0), float(w.get("used_percent") or 0)),
+            )
+            skipped.append(_skipped_row(name, worst))
             continue
         head = max(rel, key=lambda w: float(w.get("used_percent") or 0))
-        ok.append({
+        entry: dict[str, Any] = {
             "harness": name,
             "verdict": head.get("verdict") or "OK",
             "window": head.get("window"),
             "used_percent": head.get("used_percent"),
-        })
+        }
+        h5 = _five_hour_summary(active_5h)
+        if h5 is not None:
+            entry["five_hour"] = h5
+        ok.append(entry)
     chosen: dict[str, Any] | None = None
     if prefer:
         chosen = next((row for row in ok if row["harness"] == prefer), None)
     if chosen is None and ok:
-        chosen = min(ok, key=lambda row: float(row.get("used_percent") or 0))
+        chosen = min(ok, key=lambda row: (
+            float(row.get("used_percent") or 0),
+            float((row.get("five_hour") or {}).get("used_percent") or 0),
+        ))
     return {
         "harness": None if chosen is None else chosen["harness"],
         "chosen": chosen,
@@ -928,6 +1062,342 @@ def pick_harness(
         "prefer": prefer,
         "ts": result.get("ts"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Every login, banked resets, explicit instructions (Petr, 29 Nov 2026):
+# "TAKE MY EXPLICIT INSTRUCTIONS OVER THE 'ADVICE'" · "TAKE THE RESETS INTO
+# ACCOUNT" · "MAKE SURE IT LOOKS AT ALL ACCOUNTS NOT JUST ONE".
+# ---------------------------------------------------------------------------
+ACCOUNT_FRESH = timedelta(hours=6)  # another login's older reading is no reading (advice.FRESH)
+
+
+def _resets_text(count: int) -> str:
+    return f"{count} reset{'s' if count != 1 else ''} banked"
+
+
+def verdict_with_resets(
+    verdict: str,
+    used_percent: float | None,
+    resets_banked: int,
+    *,
+    individual_cap: bool = False,
+) -> tuple[str, str | None]:
+    """(verdict, reason) once the banked resets of that login and window count.
+
+    A usable reset turns a pace/projection STOP or WARN into OK ("3 resets banked").
+    At 100% used the window stays closed, but the reason says "use a reset" instead
+    of a plain STOP. An individual cap is a rejection, not a pace verdict: a reset
+    does not lift it. No reset, OK or UNKNOWN: unchanged, reason None.
+    """
+    count = int(resets_banked or 0)
+    if count <= 0 or individual_cap or verdict not in SPAWN_SKIP or used_percent is None:
+        return verdict, None
+    if float(used_percent) >= EXHAUSTED_USED:
+        return "STOP", f"use a reset ({_resets_text(count)})"
+    return "OK", _resets_text(count)
+
+
+def _group_account_samples(
+    samples: list[dict[str, Any]],
+    account_of_fn: Any,
+) -> dict[tuple[str, str | None], list[dict[str, Any]]]:
+    named = {row.get("provider") for row in samples if account_of_fn(row)}
+    groups: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
+    for row in samples:
+        provider = row.get("provider")
+        if not isinstance(provider, str):
+            continue
+        account = account_of_fn(row)
+        if account is None and provider in named:
+            continue  # anonymous legacy rows are not a login (quick_table, advice)
+        groups.setdefault((provider, account), []).append(row)
+    return groups
+
+
+def _annotate_account_windows(
+    windows: list[dict[str, Any]],
+    provider: str,
+    account: str | None,
+    label: str | None,
+    *,
+    primary: bool,
+    latest: dict[tuple[str, str], dict[str, Any]],
+    own_credits: list[dict[str, Any]],
+    now: datetime,
+    usable_credits_fn: Any,
+) -> None:
+    for w in windows:
+        w["account"], w["account_label"] = account, label
+        if w.get("verdict") == "UNKNOWN":
+            continue
+        seen = parse_ts((latest.get((provider, str(w.get("window")))) or {}).get("ts"))
+        age = None if seen is None else _epoch(now) - _epoch(seen)
+        if not primary and w.get("hours_to_reset") == 0:
+            w["verdict"], w["reason"] = "UNKNOWN", "refresh due"
+            continue
+        if primary and w.get("hours_to_reset") == 0 and age is not None and age > 86400.0:
+            w["verdict"], w["reason"] = "UNKNOWN", "refresh due"
+            continue
+        if not primary and age is not None and age > ACCOUNT_FRESH.total_seconds():
+            w["verdict"] = "UNKNOWN"
+            w["reason"] = f"reading {format_duration_hours(age / 3600.0)} old"
+            continue
+        banked = len(usable_credits_fn(own_credits, provider, str(w.get("window")), now=now)) if own_credits else 0
+        if banked:
+            w["resets_banked"] = banked
+        verdict, reason = verdict_with_resets(
+            str(w.get("verdict")), w.get("used_percent"), banked,
+            individual_cap=bool(w.get("individual_cap")),
+        )
+        if reason:
+            w["pace_verdict"], w["verdict"], w["reason"] = w.get("verdict"), verdict, reason
+
+
+def _account_best_key(block: dict[str, Any]) -> tuple:
+    active_5h = [
+        w for w in block.get("windows") or ()
+        if str(w.get("window") or "").startswith("5h") and _is_active_5h(w)
+    ]
+    five_rank = max((_VERDICT_RANK.get(str(w.get("verdict")), 0) for w in active_5h), default=0)
+    eff_rank = max(_VERDICT_RANK.get(str(block.get("verdict")), 3), five_rank)
+    five_used = max((float(w.get("used_percent") or 0) for w in active_5h), default=0.0)
+    return (
+        eff_rank,
+        float(block.get("used_percent") or 0),
+        five_used,
+        -int(block.get("resets_banked") or 0),
+        not block.get("primary"),
+    )
+
+
+def evaluate_accounts(
+    samples: list[dict[str, Any]],
+    credit_rows: list[dict[str, Any]] | None = None,
+    now: datetime | None = None,
+    *,
+    labels: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """``evaluate`` for every login, with its banked resets counted.
+
+    ``samples`` hold every account (``load_samples(all_accounts=True)``),
+    ``credit_rows`` come from ``storage.load_reset_credits``, ``labels`` map a
+    login email to its short name. Adds ``accounts``: one block per
+    (provider, login) with its own verdict and ``windows``. ``verdicts`` and
+    ``windows`` keep the ``evaluate`` shape and describe each provider's best
+    login, so a provider reads STOP only when every login does.
+
+    Another login counts only with a reading newer than ACCOUNT_FRESH and a
+    reset still ahead; otherwise it is UNKNOWN. The primary login keeps the
+    ``evaluate`` judgement, as before.
+    """
+    from ai_quotas.accounts import account_of, primary_accounts
+    from ai_quotas.reset_credits import usable_credits
+
+    now = now or datetime.now(UTC).astimezone()
+    samples = without_orca_antigravity([row for row in samples if not is_retired(row)])
+    credit_rows = list(credit_rows or [])
+    names = {str(k).lower(): str(v) for k, v in (labels or {}).items()}
+    primaries = primary_accounts(samples)
+    groups = _group_account_samples(samples, account_of)
+
+    blocks: list[dict[str, Any]] = []
+    for (provider, account), rows in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
+        if _is_cancelled(provider, account):
+            continue
+        one = evaluate(rows, now=now, providers=[provider])
+        windows = [w for w in one["windows"] if w.get("provider") == provider]
+        if not windows:
+            continue  # no quota reading (a balance-only provider): as in ``evaluate``
+        primary = account is None or account == primaries.get(provider)
+        label = names.get(account or "") or account
+        own_credits = [c for c in credit_rows
+                       if c.get("provider") == provider and account_of(c) == account]
+        _annotate_account_windows(
+            windows, provider, account, label,
+            primary=primary, latest=latest_ok_by_provider_window(rows),
+            own_credits=own_credits, now=now, usable_credits_fn=usable_credits,
+        )
+        head = dict(one["verdicts"].get(provider) or {})
+        match = next((w for w in windows if w.get("window") == head.get("window")), None)
+        if match is not None:
+            for key in ("verdict", "reason", "pace_verdict", "resets_banked", "individual_cap"):
+                if key in match:
+                    head[key] = match[key]
+        blocks.append({
+            **head, "provider": provider, "account": account, "label": label,
+            "primary": primary, "windows": windows,
+        })
+
+    result = evaluate([], now=now)  # UNKNOWN rows for the built-in providers with no login
+    for provider in dict.fromkeys(block["provider"] for block in blocks):
+        best = min((b for b in blocks if b["provider"] == provider), key=_account_best_key)
+        result["verdicts"][provider] = {
+            k: v for k, v in best.items() if k not in {"windows", "provider", "primary"}
+        }
+        result["windows"].extend(best["windows"])
+    result["accounts"] = blocks
+    return result
+
+
+def _really_over(
+    windows: list[dict[str, Any]],
+    active_5h: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+) -> str | None:
+    """Why a harness Petr named still cannot run, else None.
+
+    Really over = an individual cap, 100% weekly used with no reset banked, or
+    an active 5h window at 100% used / individual cap (banked weekly resets do
+    not lift a 5h limit). A pace or projection verdict is advice and never
+    blocks an explicit instruction.
+    """
+    for w in (*windows, *active_5h):
+        is_5h = str(w.get("window") or "").startswith("5h")
+        hrs = w.get("hours_to_reset")
+        eta = f" (resets in {format_duration_hours(float(hrs))})" if is_5h and hrs is not None and float(hrs) > 0 else ""
+        if w.get("individual_cap") and w.get("verdict") == "STOP":
+            return f"{w.get('window')} individual cap{eta}"
+        used = w.get("used_percent")
+        if used is not None and float(used) >= EXHAUSTED_USED and (is_5h or not w.get("resets_banked")):
+            suffix = "" if is_5h else ", no reset banked"
+            return f"{w.get('window')} 100% used{suffix}{eta}"
+    return None
+
+
+def _is_cancelled(provider: str, account: str | None) -> bool:
+    try:
+        from ai_quotas.config import is_cancelled_account
+
+        return is_cancelled_account(provider, account)
+    except Exception:
+        return False
+
+
+def _pick_never() -> dict[str, dict[str, str]]:
+    try:
+        from ai_quotas.config import pick_never
+        return pick_never()
+    except Exception:
+        return {}
+
+
+def _judge_login(
+    name: str,
+    provider: str,
+    allow: tuple[str, ...] | None,
+    label: str | None,
+    primary: bool,
+    wins: list[dict[str, Any]],
+    barred: str | None,
+    is_named: bool,
+) -> tuple[tuple, bool, dict[str, Any]]:
+    one = pick_harness({"windows": wins}, candidates=(name,))
+    usable = bool(one["ok"])
+    row = dict((one["ok"] or one["skipped"])[0])
+    row["account"] = label
+    if barred:
+        # Not his to spend, whatever its windows say; naming the harness does not open it.
+        row.pop("five_hour", None)
+        row.update(verdict="NEVER", reason=f"never picked: {barred}", pick_never=True)
+        return (True, True, 9, 9, 0.0, 0.0, 0, True), False, row
+    rel = _spawn_windows(wins, provider, allow)
+    active_5h = _spawn_5h_windows(wins, provider, allow)
+    head = next((w for w in (*rel, *active_5h) if w.get("window") == row.get("window")), {})
+    banked = max((int(w.get("resets_banked") or 0) for w in rel), default=0)
+    if banked:
+        row["resets_banked"] = banked
+    if usable:
+        relaxed = [f"{w.get('window')} pace {w.get('pace_verdict')}, {w.get('reason')}"
+                   for w in rel if w.get("pace_verdict") and w.get("reason")]
+        if relaxed:
+            row["note"] = " · ".join(relaxed)
+    elif head.get("reason"):
+        row["reason"] = f"{row.get('reason')} · {head['reason']}"
+    overridden = False
+    has_unknown_rel = not rel or any(w.get("verdict") == "UNKNOWN" for w in rel)
+    if not usable and is_named and row.get("verdict") != "UNKNOWN" and not has_unknown_rel:
+        over = _really_over(rel, active_5h)
+        if over is None:
+            usable = overridden = True
+            row["explicit"] = True
+            row["note"] = "explicit; advice says " + str(row.pop("reason", None) or row.get("verdict"))
+        else:
+            row["reason"] = f"{row.get('reason')} · really over: {over}"
+    rank = 0 if overridden else _VERDICT_RANK.get(str(row.get("verdict")), 3)
+    five_h_rank = max((_VERDICT_RANK.get(str(w.get("verdict")), 0) for w in active_5h), default=0)
+    five_h_used = max((float(w.get("used_percent") or 0) for w in active_5h), default=0.0)
+    order = (
+        not usable, overridden, rank, five_h_rank,
+        float(row.get("used_percent") or 0), five_h_used, -banked, not primary,
+    )
+    return order, usable, row
+
+
+def _pick_accounts(
+    result: dict[str, Any],
+    *,
+    candidates: tuple[str, ...] | list[str],
+    prefer: str | None,
+    explicit: tuple[str, ...] | list[str] | None,
+) -> dict[str, Any]:
+    """``pick_harness`` over every login, the harnesses Petr named first.
+
+    One row per harness: its login with the most left; ``accounts`` on that row
+    lists every login judged. ``account`` is the label when known, else the email.
+    A named harness is returned unless really over; its pace verdict stays on the
+    row (``verdict`` + ``note``) and the answer carries ``advice_overridden_by``.
+    """
+    named = [str(n) for n in (explicit or ()) if n]
+    blocks = result.get("accounts")
+    never_all = _pick_never()
+    ok: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for name in dict.fromkeys([*named, *candidates]):
+        provider, allow = HARNESS_SPEC.get(name, (name, None))
+        never = never_all.get(provider, {})
+        if blocks is None:
+            logins = [(None, True, list(result.get("windows") or []), None)]
+        else:
+            logins = [
+                (b.get("label") or b.get("account"), bool(b.get("primary")), list(b.get("windows") or []),
+                 never.get(str(b.get("account") or "").lower()))
+                for b in blocks if b.get("provider") == provider
+            ] or [(None, True, [], None)]
+        judged = [
+            _judge_login(name, provider, allow, label, primary, wins, barred, name in named)
+            for label, primary, wins, barred in logins
+        ]
+        _order, usable, best = min(judged, key=lambda item: item[0])
+        best = dict(best)
+        if blocks is not None:
+            best["accounts"] = [{k: v for k, v in row.items() if k != "harness"} for _o, _u, row in judged]
+        (ok if usable else skipped).append(best)
+
+    chosen: dict[str, Any] | None = None
+    for name in named:
+        chosen = next((row for row in ok if row["harness"] == name), None)
+        if chosen is not None:
+            break
+    if chosen is None and prefer:
+        chosen = next((row for row in ok if row["harness"] == prefer), None)
+    if chosen is None and ok:
+        chosen = min(ok, key=lambda row: (
+            float(row.get("used_percent") or 0),
+            float((row.get("five_hour") or {}).get("used_percent") or 0),
+        ))
+    out: dict[str, Any] = {
+        "harness": None if chosen is None else chosen["harness"],
+        "chosen": chosen,
+        "ok": ok,
+        "skipped": skipped,
+        "prefer": prefer,
+        "ts": result.get("ts"),
+    }
+    if named:
+        out["explicit"] = named
+    if chosen is not None and chosen.get("explicit"):
+        out["advice_overridden_by"] = "explicit"
+    return out
 
 
 def orca_antigravity_hidden(samples: list[dict[str, Any]]) -> bool:
@@ -1204,4 +1674,59 @@ def print_pretty(result: dict[str, Any]) -> None:
         "  units = %/h (≤12h windows) or %/d (week/month).  JSON still has pace/runway."
     )
     print("  Canonical table: ai-quotas.  This view is for verdict debugging.")
+    print()
+
+
+def print_pretty_accounts(result: dict[str, Any]) -> None:
+    """``verdicts --pretty`` for ``evaluate_accounts``: one block per login."""
+    ts = result.get("ts") or ""
+    print(f"\n  QUOTA VERDICTS — every account, banked resets counted  (as of {ts})\n")
+    blocks = list(result.get("accounts") or [])
+    order = {p: i for i, p in enumerate(DEFAULT_VERDICT_PROVIDERS)}
+    blocks.sort(key=lambda b: (order.get(str(b.get("provider")), 9), str(b.get("provider")),
+                               not b.get("primary"), str(b.get("label") or "")))
+    for block in blocks:
+        provider = str(block.get("provider") or "?")
+        label, account = block.get("label"), block.get("account")
+        who = "login not reported" if not account else str(label) if label == account else f"{label} ({account})"
+        head = f"  {provider} · {who}"
+        if block.get("primary") and account:
+            head += " · primary"
+        barred = _pick_never().get(provider, {}).get(str(account or "").lower())
+        if barred:
+            head += f" · never picked: {barred}"
+        windows = [w for w in block.get("windows") or []
+                   if str(w.get("window") or "") not in _NON_QUOTA_WINDOWS]
+        stale = {str(w.get("reason")) for w in windows
+                 if w.get("verdict") == "UNKNOWN" and w.get("reason")}
+        if windows and all(w.get("verdict") == "UNKNOWN" for w in windows):
+            print(f"{head} — UNKNOWN{': ' + ', '.join(sorted(stale)) if stale else ''}")
+            continue
+        print(head)
+        for w in sorted(windows, key=lambda w: str(w.get("window") or "")):
+            used = w.get("used_percent")
+            used_s = f"{float(used):5.1f}%" if used is not None else "     —"
+            bn = burn_need_from_metrics(w) if w.get("verdict") != "UNKNOWN" else {}
+            wh = bn.get("window_hours")
+            burn_s = format_rate_cell(bn.get("burn_24h"), window_hours=wh)
+            need_s = format_rate_cell(bn.get("need_rem"), window_hours=wh)
+            verdict = str(w.get("verdict") or "—")
+            reason = str(w.get("reason") or "")
+            if reason.startswith("use a reset"):
+                verdict, reason = reason, f"{verdict}: 100% used"
+            elif w.get("pace_verdict"):
+                reason = f"{reason} (pace {w['pace_verdict']})"
+            print(
+                f"    {str(w.get('window') or '?'):<18} {used_s}  "
+                f"{format_duration_hours(w.get('hours_to_reset')):>10}  "
+                f"{burn_s}  {need_s}  {verdict}{'  · ' + reason if reason else ''}"
+            )
+    judged = {b.get("provider") for b in blocks}
+    for name, row in (result.get("verdicts") or {}).items():
+        if name not in judged:
+            print(f"  {name} — {row.get('verdict') or 'UNKNOWN'}: no samples")
+    print()
+    print("  columns: window · used · resets in · burn 24h · need rem · verdict.")
+    print("  A banked reset turns a pace STOP/WARN into OK; at 100% used the row says use a reset.")
+    print("  Another login's reading older than 6h, or past its reset, is UNKNOWN.  ai-quotas -r refreshes.")
     print()

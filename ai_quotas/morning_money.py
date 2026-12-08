@@ -36,7 +36,6 @@ from typing import Any
 from ai_quotas.alert_text import app_name
 from ai_quotas.alerts import SPARE_1D_HOURS, SPARE_2D_HOURS, SPARE_HALF, SPARE_QUARTER
 from ai_quotas.reset_credits import EXPIRING_SOON
-from ai_quotas.subscriptions import normalize_plan
 
 STALE_DOC = timedelta(hours=6)       # panels.json older than this: say nothing
 FRESH_READING = timedelta(hours=6)   # spare value needs a current reading
@@ -48,21 +47,7 @@ MIN_USD = 5.0                        # smaller amounts are not worth a line
 MAX_VISIBLE = 3
 DEFAULT_WINDOW_HOURS = 168.0
 
-# Monthly API credits included in a subscription. Checked 13 Nov 2026:
-# https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers
-#   Max $100, Ultra $200 a month; Team pools seats for the plan owner; Pro, Free,
-#   Enterprise not eligible; claimed by linking a Console organization; unused
-#   credits expire at the end of each billing cycle, no rollover; they do not
-#   cover Claude Code.
-# https://developers.openai.com/api/docs/guides/chatgpt-api-credits
-#   ChatGPT Pro $100 / $200 / $500 tiers get $100 / $200 / $500 a month; Plus not
-#   eligible; Business pools seats for the workspace; claimed by linking an API
-#   organization; unused credits expire at the end of the billing cycle.
-# Team / Business pools belong to the workspace owner, so they are not listed.
-CLAUDE_CREDIT = {"max": 100.0, "ultra": 200.0}
 API_NAME = {"codex": "OpenAI", "claude": "Claude", "grok": "xAI", "agy": "Gemini"}  # who bills the API
-CODEX_PRO_CREDIT = {100.0, 200.0, 500.0}
-POOLED_PLANS = ("team", "business", "enterprise", "edu")
 
 
 def money_section(doc: dict | None, *, spend_rows: list[dict] | None, now: datetime, tz: tzinfo,
@@ -113,6 +98,15 @@ def _is_session(series: dict) -> bool:
     return str(series.get("window") or "").startswith("5h")
 
 
+def _is_cancelled(provider: str, login: str) -> bool:
+    try:
+        from ai_quotas.config import is_cancelled_account
+
+        return is_cancelled_account(provider, login)
+    except Exception:  # noqa: BLE001 — config errors never break the morning report
+        return False
+
+
 def _accounts(doc: dict) -> dict[tuple[str, str], dict]:
     """(provider, login) → panels, focus series, price, label. Primary = no ``account`` on the panel."""
     out: dict[tuple[str, str], dict] = {}
@@ -122,6 +116,8 @@ def _accounts(doc: dict) -> dict[tuple[str, str], dict]:
         provider = panel.get("provider")
         login = panel.get("account") or (panel.get("source") or {}).get("account")
         if not isinstance(provider, str) or not isinstance(login, str) or not login:
+            continue
+        if (panel.get("google_ai_billing") or {}).get("cancelled") is True or _is_cancelled(provider, login):
             continue
         acct = out.setdefault((provider, login), {
             "provider": provider, "login": login, "primary": False, "panels": [],
@@ -304,45 +300,43 @@ def _grok_cli_cost(doc: dict, spend_rows: list[dict] | None, now: datetime, tz: 
     return None
 
 
-def _credit_due(acct: dict) -> float | None:
-    """Monthly API credit this subscription includes (verified table above), or None."""
-    plan, provider, monthly = normalize_plan(acct["plan"]), acct["provider"], acct["monthly"]
-    if not plan or any(word in plan for word in POOLED_PLANS):
-        return None
-    if provider == "claude":
-        return next((usd for word, usd in CLAUDE_CREDIT.items() if word in plan), None)
-    if provider == "codex" and "pro" in plan and monthly in CODEX_PRO_CREDIT:
-        return monthly
-    return None
-
-
-def _api(doc: dict, accounts: dict, now: datetime, tz: tzinfo) -> tuple[list[str], list[str]]:
-    """(expiring within a week → visible, standing API items → fold) from recorded API observations."""
+def _api(doc: dict, now: datetime, tz: tzinfo) -> tuple[list[str], list[str]]:
+    """Spendable amounts and expirations from billing observations."""
     api = doc.get("api_tracking") or {}
     if api.get("unavailable"):
         return [], []
-    grants = [g for g in api.get("grants") or [] if isinstance(g, dict)]
+    accounts = [row for row in api.get("accounts") or [] if isinstance(row, dict)]
+    grants = [a["grant"] for a in accounts if isinstance(a.get("grant"), dict)]
+    if not accounts:
+        grants = [g for g in api.get("grants") or [] if isinstance(g, dict)]
     orgs = [o for o in api.get("organizations") or [] if isinstance(o, dict)]
-    expiring, fold = [], []
+    expiring = _api_expirations(orgs, grants, now, tz)
+    current = [o for o in orgs if (_ts(o.get("next_expiry_at") or o.get("expires_at")) or now + EXPIRING_SOON) > now]
+    balance = sum(_num(o.get("amount_usd")) or 0 for o in current)
+    fold = [f"API balances ${balance:,.2f} last verified"] if current else []
+    unclaimed = sum(_num(a.get("subscription_credit_usd")) or 0 for a in accounts
+                    if (a.get("grant") or {}).get("status") == "eligible")
+    if unclaimed:
+        fold.append(f"API credits to claim {_usd(unclaimed)}/mo")
+    return expiring, fold
+
+
+def _api_expirations(orgs: list[dict], grants: list[dict], now: datetime, tz: tzinfo) -> list[str]:
+    deadlines = {}
     for row in grants + orgs:
         is_grant = row.get("kind") == "grant"
-        left = _num(row.get("remaining_usd")) if is_grant else _num(row.get("amount_usd"))
-        if is_grant and left is None and row.get("status") == "issued":
-            left = _num(row.get("amount_usd"))
-        exp = _ts(row.get("expires_at"))
-        if left and left >= 1 and exp and now < exp <= now + EXPIRING_SOON:
-            provider = str(row.get("provider") or "")
-            api_name = API_NAME.get(provider, app_name(provider))
-            expiring.append((exp, f"{api_name} API {_usd(left)} {_when(exp, now, tz)}"))
-    balance = sum(v for o in orgs if (v := _num(o.get("amount_usd"))))
-    if balance >= 1:
-        fold.append(f"API balances {_usd(balance)}")
-    recorded = {(g.get("provider"), g.get("account")) for g in grants}
-    unclaimed = sum(due for key, acct in accounts.items()
-                    if key not in recorded and (due := _credit_due(acct)))
-    if unclaimed:
-        fold.append(f"API credits to claim {_usd(unclaimed)}/mo")  # the dashboard's «Credits to claim» tab
-    return [text for _, text in sorted(expiring)], fold
+        if is_grant and row.get("status") != "issued":
+            continue
+        field = "remaining_usd" if is_grant else "next_expiry_usd" if row.get("next_expiry_at") else "amount_usd"
+        left = _num(row.get(field))
+        expiry = _ts(row.get("next_expiry_at") or row.get("expires_at"))
+        if left is None or left < 1 or expiry is None or not now < expiry <= now + EXPIRING_SOON:
+            continue
+        provider = str(row.get("provider") or "")
+        organization = row.get("organization") or row.get("account")
+        deadlines[expiry, provider, str(organization)] = left
+    return [f"{API_NAME.get(provider, app_name(provider))} API ${left:,.2f} {_when(expiry, now, tz)}"
+            for (expiry, provider, _), left in sorted(deadlines.items())]
 
 
 # --- assembly -----------------------------------------------------------------------------------
@@ -387,7 +381,7 @@ def _section(doc: dict | None, *, spend_rows: list[dict] | None, now: datetime, 
         if due:
             first, n = min(due), len(due)
             soon.append((first, f"{acct['name']} {n} reset{'s' if n > 1 else ''} {_when(first, now, tz)}"))
-    api_soon, api_fold = _api(doc, accounts, now, tz)
+    api_soon, api_fold = _api(doc, now, tz)
     expiring = [text for _, text in sorted(soon)] + api_soon
     if expiring:
         warnings.append("expiring: " + " · ".join(expiring[:3]))

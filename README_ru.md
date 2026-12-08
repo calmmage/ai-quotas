@@ -78,13 +78,15 @@ AI_QUOTAS_SAMPLES=tests/fixtures/multi.jsonl uv run ai-quotas --no-refresh
 
 | Поверхность | Команда |
 |---------|---------|
-| **Таблица** | `uv run ai-quotas` — used% · burn vs need · reset ETA · цвет темпа |
+| **Таблица** | `uv run ai-quotas` — одна основная квота на агента/аккаунт: **remains** (осталось), spent (потрачено), сброс и возраст данных. `-r` обновляет; `--full` добавляет вторичные квоты и темп расхода. |
 | **Даш** | `make dash` — разовый сервер. Живой агент: `make start` / `make restart` / `make deploy` |
 | **Вердикты** | `uv run ai-quotas verdicts` — `STOP` / `WARN` / `OK` (код выхода 2 / 1 / 0) |
 | **Алерты** | Telegram, когда **сжигается** ещё высокий бар, или **reset скоро**, а квота осталась |
 | **Spend** | `uv run ai-quotas spend` — локальные токены/$ сессий (логи Claude / Codex / Grok) |
 | **Автоматизация** | `make install-automation` — сэмпл каждые 30м + dash KeepAlive + недельная проверка spend |
 | **Сэмплеры** | `make login PROVIDER=claude NAME=work` — логин, который сам себя обновляет; сэмплится здесь или на сервере ([docs/SAMPLERS.md](docs/SAMPLERS.md)) |
+
+В терминале **remains** — жирным голубым, **spent** — приглушённым; строки `petr.b.lavrov`, включая кредиты, — жирным на мягком серо-синем фоне. По умолчанию видны недельные квоты Claude, Codex, Grok и Gemini. Fable, Argon и короткие окна продолжают собираться и доступны через `--full`.
 
 Дефолтный 2×2 — **Claude / Codex / Grok / Gemini**. Gemini — внешний адаптер (`AI_QUOTAS_EXTRA_ADAPTERS`). OpenRouter встроенный, показывается с `--full`, не на этом 2×2.
 

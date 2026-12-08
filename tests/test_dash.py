@@ -273,6 +273,45 @@ def _post(url: str, payload: dict, token: str | None = None):
         return exc.code, json.loads(exc.read().decode())
 
 
+def test_reset_check_is_scoped_to_configured_local_account(tmp_path, monkeypatch):
+    import json
+
+    from ai_quotas import claude_reset_worker
+
+    account = "person@example.com"
+    seen = []
+    monkeypatch.setattr(claude_reset_worker, "is_configured", lambda name: name == account)
+
+    def check(name):
+        seen.append(name)
+        return {"status": "ok", "account": name, "groups": []}
+
+    monkeypatch.setattr(claude_reset_worker, "check", check)
+    server = make_server(tmp_path, 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        endpoint = "http://%s:%d/api/reset-check" % server.server_address
+        capability = endpoint + "?account=" + account
+        assert _get(capability)[0] == 403
+        server.reset_checks_enabled = True
+        assert _get(capability, Host="example.org")[0] == 403
+        token = json.loads(_get(capability)[2])["token"]
+        assert _post(endpoint, {"account": account})[0] == 403
+        assert _post(endpoint, {"account": "other@example.com"}, token)[0] == 403
+        assert _post(endpoint, {"account": account, "command": "ls"}, token)[0] == 400
+        assert seen == []
+        status, result = _post(endpoint, {"account": account}, token)
+        assert status == 202 and result["account"] == account
+        assert server.settings_changed.wait(3)
+        assert seen == [account]
+        assert json.loads(_get(capability)[2])["job"]["result"]["account"] == account
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
 def test_check_now_probes_one_provider_and_wakes_regen(tmp_path):
     """Check now returns that provider's usage and does not echo raw payloads."""
     import json
@@ -1097,3 +1136,34 @@ const fire = () => { const t = timers.pop(); timers = []; return t ? t[0]() : Pr
     assert out["stopped"] is True
     assert out["timersAfterStop"] == 0
     assert out["gets"] == 3  # initial + change B + change C
+
+
+def test_ui_event_log_persists_and_logs_failures(tmp_path):
+    """POST /api/ui-event records both successes and rejected payloads into ui-events.jsonl."""
+    import json
+
+    out = tmp_path / "plots"
+    out.mkdir()
+    httpd = make_server(out, 0)
+    thread = threading.Thread(target=httpd.serve_forever, name="dash-ui-log", daemon=True)
+    thread.start()
+    try:
+        base = "http://%s:%d" % httpd.server_address
+        status, ok_resp = _post(f"{base}/api/ui-event", {
+            "event": "sanity_modal_open", "target": "proportions", "detail": "alerts=8", "ok": True,
+        })
+        assert status == 200 and ok_resp["ok"] is True
+        status, bad_resp = _post(f"{base}/api/ui-event", {"event": ""})
+        assert status == 400 and "Missing event name" in bad_resp["error"]
+        status, _, raw = _get(f"{base}/api/ui-events")
+        assert status == 200
+        events = json.loads(raw)["events"]
+        assert len(events) >= 2
+        assert events[-2]["event"] == "sanity_modal_open" and events[-2]["ok"] is True
+        assert events[-1]["event"] == "rejected" and events[-1]["ok"] is False
+        persisted = (tmp_path / "ui-events.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(persisted) >= 2
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=3)

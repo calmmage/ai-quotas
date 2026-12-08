@@ -1,0 +1,544 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script>
+__VIEW_MODE_JS__
+  </script>
+  <title>AI Quotas · Squares</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --well: #171d2b;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #eef2f8;
+      --muted: #8b95ab;
+      --dim: #5d677c;
+      --warn: #facc15;
+      --warn-bg: rgba(250, 204, 21, 0.14);
+      --warn-border: rgba(250, 204, 21, 0.52);
+      --radius: 16px;
+      --sq: 168px;
+      --gap: 12px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+      min-height: 100vh;
+      padding: 22px clamp(14px, 4vw, 44px) 40px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .age { font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; cursor: default; }
+    .controls { display: flex; align-items: center; gap: 8px; }
+
+    button {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      background: var(--surface);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 7px 11px;
+      min-height: 34px;
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: border-color 160ms ease-out, background 160ms ease-out, color 160ms ease-out, transform 160ms ease-out;
+    }
+    @media (hover: hover) {
+      button:hover:not(:disabled) { border-color: var(--border-strong); background: #182030; color: var(--text); transform: translateY(-1px); }
+      button.refresh-btn:hover:not(:disabled) { background: rgba(59, 130, 246, 0.3); border-color: rgba(120, 200, 255, 0.7); }
+    }
+    button:disabled { opacity: 0.7; cursor: wait; }
+    button.active { border-color: rgba(120, 200, 255, 0.55); color: #a9dcff; }
+    button.icon-btn { padding: 7px 9px; min-width: 34px; }
+    button.info-btn { font: italic 600 14px Georgia, serif; }
+    button.refresh-btn { border-color: rgba(120, 200, 255, 0.4); background: rgba(59, 130, 246, 0.18); color: #dbeafe; }
+    button.refresh-btn.done { border-color: rgba(52, 211, 153, 0.6); color: #a7f3d0; }
+    button.refresh-btn.partial { border-color: var(--warn-border); color: var(--warn); }
+    .spin { animation: spin 0.85s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .status-note {
+      margin: -8px 0 14px;
+      font-size: 12px;
+      color: #fde68a;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .status-note[hidden] { display: none; }
+
+    /* Provider groups: thin dim line with the name, up to three squares a row. */
+    .grid { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 18px 22px; }
+    .group { display: flex; flex-direction: column; gap: 7px; max-width: calc(3 * var(--sq) + 2 * var(--gap)); }
+    .group-name {
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--dim);
+      border-top: 1px solid var(--border);
+      padding-top: 5px;
+    }
+    .group-cards { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px var(--gap); }
+    .card { display: flex; flex-direction: column; gap: 5px; width: var(--sq); }
+    .card.is-muted { opacity: 0.5; }
+    .grid.has-warns .card:not(.has-warning)::before { content: ""; height: 24px; }
+
+    .warn-above {
+      height: 24px;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      padding: 4px 7px;
+      border-radius: 8px;
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .warn-above svg { flex: 0 0 auto; }
+    .warn-above span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; padding: 0 2px; }
+    .card-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .card-reset { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+    .square {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      border-radius: var(--radius);
+      background: var(--well);
+      border: 1px solid var(--border-strong);
+      overflow: hidden;
+      display: grid;
+      cursor: default;
+      transition: transform 180ms ease-out, border-color 180ms ease-out, box-shadow 180ms ease-out;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 22px rgba(0, 0, 0, 0.3);
+    }
+    @media (hover: hover) {
+      .square:hover { transform: translateY(-2px); border-color: rgba(255, 255, 255, 0.32); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 12px 26px rgba(0, 0, 0, 0.4); }
+      .square:hover .fill { opacity: 1; }
+    }
+    .card.has-warning .square { border-color: var(--warn-border); }
+    .square.split { grid-template-columns: 1fr 1fr; }
+    .square::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 2;
+      background-image:
+        linear-gradient(to bottom, transparent calc(50% - 0.5px), rgba(255,255,255,0.07) 50%, transparent calc(50% + 0.5px));
+    }
+    .half { position: relative; height: 100%; overflow: hidden; }
+    .square.split .half:first-child { border-right: 1px solid rgba(11, 14, 20, 0.72); }
+    .fill {
+      position: absolute;
+      left: 0; right: 0; bottom: 0;
+      height: 100%;
+      transform-origin: bottom;
+      transform: scaleY(var(--fill, 0));
+      opacity: 0.72;
+      transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease-out;
+      background: linear-gradient(180deg,
+        color-mix(in srgb, var(--c) 96%, white 10%) 0%,
+        color-mix(in srgb, var(--c) 82%, black 12%) 100%);
+      box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.28);
+    }
+    .overlay {
+      position: relative;
+      z-index: 3;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      pointer-events: none;
+    }
+    .pct { font-size: 28px; font-weight: 700; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; color: #fff; text-shadow: 0 1px 10px rgba(0,0,0,0.55); }
+    .square.split .pct { font-size: 20px; }
+    .pct.is-missing { color: var(--dim); text-shadow: none; }
+    .seg-name { font-size: 9.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: rgba(255,255,255,0.8); text-shadow: 0 1px 6px rgba(0,0,0,0.65); }
+    .banked {
+      position: absolute;
+      top: 6px; right: 6px;
+      z-index: 4;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: rgba(11, 14, 20, 0.55);
+      color: #c7d6f5;
+      font-variant-numeric: tabular-nums;
+    }
+    .empty-state { color: var(--muted); padding: 48px 16px; border: 1px dashed var(--border); border-radius: var(--radius); width: 100%; text-align: center; }
+
+    /* One tooltip at a time, on top, fades. Hover on desktop, tap on a phone. */
+    #tip, #info {
+      position: fixed;
+      z-index: 50;
+      max-width: 280px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: #1d2433;
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-line;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+      opacity: 0;
+      visibility: hidden;
+      transform: translateY(3px);
+      transition: opacity 150ms ease-out, transform 150ms ease-out, visibility 0s ease-out 150ms;
+      pointer-events: none;
+    }
+    #tip.on, #info.on { opacity: 1; visibility: visible; transform: none; transition: opacity 150ms ease-out, transform 150ms ease-out; }
+    #info { max-width: 340px; pointer-events: auto; white-space: normal; }
+    #info ul { list-style: none; display: flex; flex-direction: column; gap: 8px; }
+    #info q { color: var(--text); }
+    #info small { display: block; color: var(--dim); margin-top: 2px; }
+
+    @media (max-width: 560px) {
+      :root { --gap: 10px; --sq: min(150px, calc((100vw - 24px - 21px) / 3)); --radius: 13px; }
+      body { padding: 12px 12px 28px; }
+      .grid { gap: 14px 10px; }
+      .pct { font-size: 22px; }
+      .square.split .pct { font-size: 15px; }
+      .seg-name { font-size: 8.5px; }
+      .card-title { font-size: 12px; }
+      .card-reset { font-size: 10px; }
+      .warn-above { justify-content: center; padding: 4px; }
+      .warn-above span { display: none; }
+    }
+    html[data-view="phone"] body { padding: 12px 12px 28px; }
+    @media (prefers-reduced-motion: reduce) {
+      *, #tip, #info { transition: none !important; animation: none !important; }
+      .square:hover, button:hover:not(:disabled) { transform: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <span class="age" id="age">…</span>
+      <div class="controls">
+        <button id="refresh-btn" class="refresh-btn" type="button" data-tip="Recheck every quota right now">
+          <svg id="refresh-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+          </svg>
+          <span id="refresh-label">Refresh</span>
+        </button>
+        <button id="toggle-all" type="button" hidden></button>
+        <button type="button" class="icon-btn" data-view-toggle hidden></button>
+        <button id="info-btn" type="button" class="icon-btn info-btn" aria-label="What this page is for" data-tip="What this page is for">i</button>
+      </div>
+    </header>
+    <div id="status-note" class="status-note" hidden></div>
+    <main id="grid" class="grid" aria-live="polite"></main>
+  </div>
+  <div id="tip" role="tooltip"></div>
+  <div id="info" role="dialog" aria-label="Petr's words about this page">
+    <ul>
+      <li><q>literally just squares filled up to the size of how much quota left … left half of the square is Opus remaining, right half of the square is Fable remaining</q><small>Petr · 5 Dec 2026 17:17 · Antigravity chat</small></li>
+      <li><q>For the mobile version of AI quotas page, let's make that the default view, and also have a refresh button to recheck everything right now, and show a yellow warning sign above the quotas that weren't able to recheck.</q><small>Petr · 5 Dec 2026 17:18 · Antigravity chat dbb59266</small></li>
+    </ul>
+  </div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const gridEl = $('grid'), ageEl = $('age'), toggleAllBtn = $('toggle-all');
+    const refreshBtn = $('refresh-btn'), refreshIcon = $('refresh-icon'), refreshLabel = $('refresh-label');
+    const noteEl = $('status-note'), tipEl = $('tip'), infoEl = $('info'), infoBtn = $('info-btn');
+    const WARN_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+
+    let showAll = new URLSearchParams(location.search).get('all') === '1';
+    let refreshToken = null, canRefresh = false, liveUrl = null, staticMirror = false, refreshing = false;
+
+    // ── tooltip: one at a time, fades, placed next to its element ──
+    let tipFor = null;
+    function place(el, box) {
+      const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+      let top = r.top - b.height - 8;
+      if (top < 6) top = r.bottom + 8;
+      const left = Math.min(Math.max(6, r.left + r.width / 2 - b.width / 2), innerWidth - b.width - 6);
+      box.style.top = `${top}px`;
+      box.style.left = `${left}px`;
+    }
+    function showTip(el) {
+      if (!el.dataset.tip) return;
+      tipFor = el;
+      tipEl.textContent = el.dataset.tip;
+      place(el, tipEl);
+      tipEl.classList.add('on');
+    }
+    function hideTip() { tipFor = null; tipEl.classList.remove('on'); }
+    document.addEventListener('pointerover', e => {
+      if (e.pointerType === 'touch') return;
+      const el = e.target.closest('[data-tip]');
+      if (el && el !== tipFor) showTip(el);
+      else if (!el) hideTip();
+    });
+    document.addEventListener('click', e => {
+      if (!e.target.closest('#info, #info-btn')) infoEl.classList.remove('on');
+      const el = e.target.closest('[data-tip]');
+      // Taps on squares and warnings show their tooltip; buttons act.
+      if (el && !el.matches('button')) { el === tipFor && tipEl.classList.contains('on') ? hideTip() : showTip(el); }
+      else hideTip();
+    });
+    addEventListener('scroll', hideTip, { passive: true });
+    infoBtn.addEventListener('click', () => {
+      hideTip();
+      const open = !infoEl.classList.contains('on');
+      if (open) place(infoBtn, infoEl);
+      infoEl.classList.toggle('on', open);
+    });
+
+    function apiUrl(suffix) {
+      return (/\/squares(\/|$)/.test(location.pathname) ? '../api/squares' : './api/squares') + suffix;
+    }
+    const fmtPct = v => v == null ? '—' : `${Math.round(v)}%`;
+    function hhmm(iso) {
+      const d = new Date(iso);
+      return isNaN(d) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+    function segmentTip(sq, seg) {
+      const lines = [`${sq.provider_name} ${sq.label}${seg.name && (sq.segments || []).length > 1 ? ' · ' + seg.name : ''}`];
+      lines.push(seg.left == null ? 'no fresh reading' : `${Math.round(seg.left)}% left · ${Math.round(seg.used)}% used`);
+      if (seg.resets_in && seg.resets_in !== '—') lines.push(`resets in ${seg.resets_in}`);
+      if (seg.banked > 0) lines.push(`+${seg.banked} banked reset${seg.banked > 1 ? 's' : ''}`);
+      lines.push(sq.account);
+      return lines.join('\n');
+    }
+    function setNote(text) {
+      noteEl.hidden = !text;
+      noteEl.innerHTML = text ? `${WARN_SVG}<span></span>` : '';
+      if (text) noteEl.querySelector('span').textContent = text;
+    }
+
+    function renderHeader(data, squares) {
+      if (typeof data.refresh_token === 'string') refreshToken = data.refresh_token;
+      if (typeof data.can_refresh === 'boolean') canRefresh = data.can_refresh;
+      if (typeof data.live_url === 'string' && data.live_url) liveUrl = data.live_url;
+      if (!canRefresh) {
+        refreshBtn.dataset.tip = liveUrl ? 'Saved copy · opens your Mac page and rechecks there' : 'Saved copy · recheck runs on your Mac page';
+      }
+      const hidden = data.hidden_count || 0;
+      toggleAllBtn.hidden = !(hidden > 0 || showAll);
+      toggleAllBtn.classList.toggle('active', showAll);
+      toggleAllBtn.textContent = showAll ? 'Active' : `+${hidden}`;
+      toggleAllBtn.dataset.tip = showAll ? 'Show active accounts only' : `Show ${hidden} hidden account${hidden === 1 ? '' : 's'}`;
+      const age = data.newest_age_minutes;
+      ageEl.textContent = typeof age === 'number' ? (age < 1 ? 'just now' : age < 90 ? `${Math.round(age)}m ago` : `${Math.round(age / 60)}h ago`) : 'saved';
+      const checked = data.rechecked_at ? `\nrechecked ${hhmm(data.rechecked_at)}` : '';
+      ageEl.dataset.tip = `newest reading · ${squares.length} quotas${checked}`;
+    }
+
+    function renderCard(sq) {
+      const card = document.createElement('section');
+      card.className = 'card' + (sq.excluded || sq.missing ? ' is-muted' : '') + (sq.recheck_warning ? ' has-warning' : '');
+      if (sq.recheck_warning) {
+        const warn = document.createElement('div');
+        warn.className = 'warn-above';
+        warn.setAttribute('role', 'note');
+        warn.dataset.tip = `Couldn't recheck\n${sq.recheck_warning}`;
+        warn.dataset.key = `${sq.provider}|${sq.account}|warn`;
+        warn.innerHTML = `${WARN_SVG}<span></span>`;
+        warn.querySelector('span').textContent = sq.recheck_warning;
+        card.append(warn);
+      }
+      const head = document.createElement('div');
+      head.className = 'card-head';
+      const title = document.createElement('span');
+      title.className = 'card-title';
+      title.textContent = sq.label;
+      const reset = document.createElement('span');
+      reset.className = 'card-reset';
+      reset.textContent = sq.resets_in !== '—' ? sq.resets_in : '';
+      head.append(title, reset);
+
+      const segs = sq.segments || [];
+      const box = document.createElement('div');
+      box.className = 'square' + (segs.length >= 2 ? ' split' : '');
+      for (const seg of segs) {
+        const half = document.createElement('div');
+        half.className = 'half';
+        half.dataset.tip = segmentTip(sq, seg);
+        half.dataset.key = `${sq.provider}|${sq.account}|${seg.key}`;
+        const fill = document.createElement('div');
+        fill.className = 'fill';
+        fill.style.setProperty('--c', seg.color || '#60A5FA');
+        fill.style.setProperty('--fill', `${(seg.left == null ? 0 : Math.max(0, Math.min(100, seg.left))) / 100}`);
+        const overlay = document.createElement('div');
+        overlay.className = 'overlay';
+        const pct = document.createElement('div');
+        pct.className = 'pct' + (seg.left == null ? ' is-missing' : '');
+        pct.textContent = fmtPct(seg.left);
+        overlay.append(pct);
+        if (segs.length >= 2) {
+          const name = document.createElement('div');
+          name.className = 'seg-name';
+          name.textContent = seg.name;
+          overlay.append(name);
+        }
+        half.append(fill, overlay);
+        box.append(half);
+      }
+      if (sq.banked_text) {
+        const badge = document.createElement('span');
+        badge.className = 'banked';
+        badge.textContent = sq.banked_text;
+        box.append(badge);
+      }
+      card.append(head, box);
+      return card;
+    }
+
+    function renderSquares(data) {
+      const squares = data.squares || [];
+      renderHeader(data, squares);
+      if (!squares.length) {
+        gridEl.innerHTML = '<div class="empty-state">No readings yet — tap Refresh.</div>';
+        return;
+      }
+      gridEl.classList.toggle('has-warns', squares.some(sq => sq.recheck_warning));
+      const groups = new Map();
+      for (const sq of squares) {
+        if (!groups.has(sq.provider_name)) groups.set(sq.provider_name, []);
+        groups.get(sq.provider_name).push(sq);
+      }
+      gridEl.replaceChildren(...[...groups].map(([name, list]) => {
+        const g = document.createElement('div');
+        g.className = 'group';
+        const label = document.createElement('div');
+        label.className = 'group-name';
+        label.textContent = name;
+        const cards = document.createElement('div');
+        cards.className = 'group-cards';
+        cards.append(...list.map(renderCard));
+        g.append(label, cards);
+        return g;
+      }));
+      // A re-render (live data, the 15 s poll) keeps an open tooltip on its new element.
+      if (tipFor && !document.body.contains(tipFor)) {
+        const again = tipFor.dataset.key && gridEl.querySelector(`[data-key="${CSS.escape(tipFor.dataset.key)}"]`);
+        again ? showTip(again) : hideTip();
+      }
+    }
+
+    async function load() {
+      const qs = showAll ? '?all=1' : '';
+      if (!staticMirror) {
+        try {
+          const res = await fetch(apiUrl(qs), { cache: 'no-store' });
+          if (res.ok) { livePainted = true; return renderSquares(await res.json()); }
+        } catch (_) { /* no live server: the saved copy below */ }
+      }
+      try {
+        const res = await fetch('./data.json', { cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        staticMirror = true;
+        renderSquares(await res.json());
+      } catch (err) {
+        ageEl.textContent = `failed to load (${err.message})`;
+      }
+    }
+
+    function finishButton(state, text) {
+      refreshBtn.classList.add(state);
+      refreshLabel.textContent = text;
+      setTimeout(() => { refreshBtn.classList.remove(state); refreshLabel.textContent = 'Refresh'; }, 3000);
+    }
+
+    async function recheckNow() {
+      if (refreshing) return;
+      if (staticMirror && !canRefresh) {
+        if (liveUrl) { (window.top || window).location.href = `${liveUrl}#recheck`; return; }
+        setNote('Saved copy — recheck runs on your Mac page');
+        return;
+      }
+      refreshing = true;
+      hideTip();
+      refreshBtn.disabled = true;
+      refreshIcon.classList.add('spin');
+      refreshLabel.textContent = 'Checking…';
+      setNote('');
+      let outcome = null;
+      try {
+        if (!refreshToken) await load();
+        const headers = refreshToken ? { 'X-Quota-Token': refreshToken } : {};
+        const res = await fetch(apiUrl(`/refresh${showAll ? '?all=1' : ''}`), { method: 'POST', headers, cache: 'no-store' });
+        const body = await res.json().catch(() => ({}));
+        if (res.ok) {
+          renderSquares(body);
+          const failed = body.recheck_failed || 0;
+          outcome = failed ? ['partial', `${failed} not rechecked`] : ['done', 'Rechecked'];
+        } else {
+          setNote(body.error || `Recheck failed (HTTP ${res.status})`);
+        }
+      } catch (err) {
+        setNote(`Recheck failed: ${err.message}`);
+      } finally {
+        refreshing = false;
+        refreshBtn.disabled = false;
+        refreshIcon.classList.remove('spin');
+        refreshLabel.textContent = 'Refresh';
+        if (outcome) finishButton(...outcome);
+      }
+    }
+
+    toggleAllBtn.addEventListener('click', () => { showAll = !showAll; load(); });
+    refreshBtn.addEventListener('click', () => recheckNow());
+
+    // The saved copy beside the page paints at once; live readings replace it.
+    let livePainted = false;
+    const isLocalHost = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+    const initialStatic = (!showAll ? fetch('./data.json', { cache: 'no-store' })
+      .then(r => r.ok ? r.json() : null)
+      .then(d => {
+        if (d) {
+          if (!isLocalHost && d.can_refresh === false) staticMirror = true;
+          if (!livePainted && !gridEl.children.length) renderSquares({ ...d, can_refresh: isLocalHost ? undefined : d.can_refresh });
+        }
+        return d;
+      })
+      .catch(() => null) : Promise.resolve(null));
+    initialStatic.then(() => load()).then(() => {
+      livePainted = true;
+      // Opened from the saved copy's Refresh: recheck here at once.
+      if (/recheck/.test(location.hash) && canRefresh) {
+        for (const w of [window, window.top]) {
+          try { w.history.replaceState(null, '', w.location.pathname + w.location.search); } catch (_) { /* other origin */ }
+        }
+        recheckNow();
+      }
+    });
+    setInterval(() => { if (!refreshing) load(); }, 15000);
+  </script>
+</body>
+</html>

@@ -72,9 +72,17 @@ def test_gemini_flash_does_not_read_the_pro_bucket():
 
 def test_opus_is_not_blocked_by_a_fable_stop():
     result = _result()
-    assert core.pick_harness(result, candidates=("claude",))["harness"] is None
+    assert core.pick_harness(result, candidates=("claude",))["harness"] == "claude"
     assert core.pick_harness(result, candidates=("claude-opus",))["harness"] == "claude-opus"
     assert core.pick_harness(result, candidates=("claude-fable",))["harness"] is None
+
+
+def test_fable_needs_both_scoped_and_shared_week():
+    scoped = _window("claude", "week_fable", 30)
+    week = _window("claude", "week", 10)
+    for windows in ([week], [scoped], [scoped, _window("claude", "week", 100, "STOP")]):
+        assert core.pick_harness({"windows": windows}, candidates=("claude-fable",))["harness"] is None
+    assert core.pick_harness({"windows": [week, scoped]}, candidates=("claude-fable",))["harness"] == "claude-fable"
 
 
 def test_smart_tier_omits_fable_unless_planning():

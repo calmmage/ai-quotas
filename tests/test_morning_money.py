@@ -137,7 +137,7 @@ def test_recorded_api_credits_expiring_soon_are_visible_and_claims_drop_from_the
              "amount_usd": 100.0, "remaining_usd": 60.0, "expires_at": (NOW + timedelta(days=2)).isoformat()}
     api = {"organizations": [], "grants": [grant], "unavailable": False}
     out = run(doc(quiet_claude(), api=api))
-    assert "expiring: Claude API $60 Sun 08:05" in out["visible"]
+    assert "expiring: Claude API $60.00 Sun 08:05" in out["visible"]
     assert not any("to claim" in f for f in out["fold"])
 
 
@@ -222,8 +222,20 @@ def test_thirty_day_waste_and_verified_api_credit_amounts():
     out = run(doc(quiet_claude(), claude_shared, codex, codex_work, plus))
     waste = next(f for f in out["fold"] if f.startswith("unused in 30 days"))
     assert waste == "unused in 30 days $52 of $920/mo · Claude shared $52"  # Codex net of its free refill: 0
-    # Claude Max $100 each, Codex Pro $500 tier $500; Team and Plus are not eligible.
-    assert "API credits to claim $700/mo" in out["fold"][-1]
+    assert not any("API credits to claim" in line for line in out["fold"])
+
+
+def test_api_expiry_uses_real_remaining_and_counts_matching_org_once():
+    expiry = (NOW + timedelta(days=2)).isoformat()
+    grant = {"kind": "grant", "provider": "claude", "account": "me@x.com", "status": "issued",
+             "organization": "Friend", "amount_usd": 200.0, "remaining_usd": 170.43, "expires_at": expiry}
+    balance = {"kind": "balance", "provider": "claude", "organization": "Friend",
+               "amount_usd": 170.43, "expires_at": expiry}
+    older = {**grant, "organization": "Other", "amount_usd": 500.0, "remaining_usd": None}
+    api = {"organizations": [balance], "grants": [grant, older]}
+    result = run(doc(quiet_claude(), api=api))
+    assert "expiring: Claude API $170.43 Sun 08:05" in result["visible"]
+    assert any("API balances $170.43 last verified" in line for line in result["fold"])
 
 
 def test_the_section_stays_short_grouped_and_free_of_empty_words():
@@ -242,3 +254,19 @@ def test_the_section_stays_short_grouped_and_free_of_empty_words():
     for line in out["visible"] + out["fold"]:
         assert line.count(" · ") <= 2, line  # never more than three items at one level
     assert "<" not in text and "&" not in text  # plain text; the caller escapes
+
+
+def test_cancelled_google_billing_and_config_panels_are_excluded(monkeypatch):
+    swiss = panel("agy", "swiss@x.com", label="swiss", monthly=20, plan="google_ai_pro",
+                  series_=[series(FLAT_DAY, usd=4.67, reset_in=100)])
+    swiss["google_ai_billing"] = {"cancelled": True, "monthly_usd": 0.0}
+    cfg_cancelled = panel("agy", "cancelled@x.com", label="cancelled", monthly=20, plan="google_ai_pro",
+                          series_=[series(FLAT_DAY, usd=4.67, reset_in=100)])
+    monkeypatch.setattr(
+        "ai_quotas.config.is_cancelled_account",
+        lambda prov, login: prov == "agy" and login == "cancelled@x.com",
+    )
+    out = run(doc(quiet_claude(), swiss, cfg_cancelled))
+    assert out["visible"] == ["yesterday: $0 used of $7/day paid"]  # only Claude ($46.67/wk) counted
+    text = "\n".join(out["visible"] + out["fold"])
+    assert "swiss" not in text and "cancelled" not in text

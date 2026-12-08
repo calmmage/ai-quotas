@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,14 +19,18 @@ from typing import Any, Callable
 
 from ai_quotas import core
 from ai_quotas.alert_plot import plot_png
-from ai_quotas.alert_text import first_line, format_alert, format_refresh, local_tz, logins_by_app, plain
+from ai_quotas.alert_text import (
+    alert_card, first_line, format_alert, format_refresh, local_tz, logins_by_app, plain, refresh_card,
+)
 from ai_quotas.notify import (
-    CAPTION_LIMIT, ping_role, send_email, send_telegram, send_telegram_photo, send_urgent,
+    CAPTION_LIMIT, ping_role, send_card, send_email, send_telegram, send_telegram_photo, send_urgent,
 )
 from ai_quotas.paths import data_dir, samples_path
+from ai_quotas.quota_pressure import burn_notification_severity, is_weekly_pool, limiting_weekly_pool
 from ai_quotas.reset_credits import EXPIRING_SOON, burn_relaxation, parse_ts as parse_credit_ts, usable_credits
 from ai_quotas.accounts import primary_accounts, primary_only
 from ai_quotas.storage import load_reset_credits
+from ai_quotas.reset_check import trigger_for_sent_resets, trigger_reset_count_check
 from ai_quotas.reset_notifications import reset_items, reset_marker
 
 # Spare quota before the scheduled reset. "More than half" two days out,
@@ -35,18 +40,14 @@ SPARE_2D_HOURS = 48.0
 SPARE_1D_HOURS = 24.0
 SPARE_HALF = 50.0
 SPARE_QUARTER = 25.0
-BURN_WARN_PACE = 300.0
-BURN_STOP_PACE = 500.0
-BURN_RESERVE_FACTOR = 0.5
 STATE_NAME = "alert-state.json"
 LOG_NAME = "alert-log.jsonl"
 _SESSION_WINDOWS = ("5h",)
 _SKIP_WINDOWS = frozenset({
     "overage_credits", "credits_balance", "credit_grant", "unknown", "credits", "free_daily", "—",
 })
-# Independent agy week buckets. The provider verdict keeps one of them;
-# the other still alerts.
-_AGY_BUCKET_WINDOWS = frozenset({"week_gemini_pro", "week_opus"})
+# Independent agy week bucket (Gemini only; Claude/GPT excluded).
+_AGY_BUCKET_WINDOWS = frozenset({"week_gemini_pro"})
 
 
 def state_path(override: str | Path | None = None) -> Path:
@@ -71,6 +72,8 @@ def load_state(path: str | Path | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {"sent": sent}
     if isinstance(data.get("morning"), str):
         out["morning"] = data["morning"]  # last morning report date (local)
+    if isinstance(data.get("weekly_sanity"), str):
+        out["weekly_sanity"] = data["weekly_sanity"]  # last weekly summary ISO week
     return out
 
 
@@ -80,6 +83,8 @@ def save_state(state: dict[str, Any], path: str | Path | None = None) -> None:
     payload: dict[str, Any] = {"sent": dict(state.get("sent") or {})}
     if isinstance(state.get("morning"), str):
         payload["morning"] = state["morning"]
+    if isinstance(state.get("weekly_sanity"), str):
+        payload["weekly_sanity"] = state["weekly_sanity"]
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     tmp.replace(p)
@@ -120,31 +125,7 @@ def burn_severity(row: dict[str, Any]) -> str | None:
     With one day of a week left that is 50 * 24 / 168 = 7.14% remaining.
     Exhausted quota warrants STOP even without a measurable recent burn rate.
     """
-    used = row.get("used_percent")
-    hours_left = row.get("hours_to_reset")
-    window_hours = row.get("window_hours")
-    if (
-        not _is_primary_window(str(row.get("window") or ""))
-        or not all(_finite(v) for v in (used, hours_left, window_hours))
-        or hours_left <= 0
-        or window_hours <= 0
-        or _reset_time(row.get("resets_at")) is None
-    ):
-        return None
-    remaining = 100.0 - used
-    threshold = 100.0 * BURN_RESERVE_FACTOR * min(1.0, hours_left / window_hours)
-    if remaining > threshold:
-        return None
-    if remaining <= 0:
-        return "STOP"
-    pace = row.get("pace_pct")
-    if not _finite(pace):
-        return None
-    if pace >= BURN_STOP_PACE:
-        return "STOP"
-    if pace >= BURN_WARN_PACE:
-        return "WARN"
-    return None
+    return burn_notification_severity(row) if _is_primary_window(str(row.get("window") or "")) else None
 
 
 def _as_utc(now: datetime | None) -> datetime:
@@ -244,7 +225,9 @@ def _alert_rows(result: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     rows: list[tuple[str, dict[str, Any]]] = []
     seen: set[tuple[str, str]] = set()
     for provider, row in verdicts.items():
-        if not isinstance(row, dict) or str(provider) in core.RETIRED_PROVIDERS:
+        if not isinstance(row, dict) or core.is_retired(
+            {"provider": str(provider), "window": row.get("window")}
+        ):
             continue
         key = (str(provider), str(row.get("window") or ""))
         rows.append((str(provider), row))
@@ -254,6 +237,8 @@ def _alert_rows(result: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             continue
         provider = str(row.get("provider") or "")
         window = str(row.get("window") or "")
+        if core.is_retired({"provider": provider, "window": window}):
+            continue
         if provider != "agy" or window not in _AGY_BUCKET_WINDOWS:
             continue
         if (provider, window) in seen:
@@ -261,6 +246,44 @@ def _alert_rows(result: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         rows.append((provider, row))
         seen.add((provider, window))
     return rows
+
+
+def _burn_alert(provider: str, primary: dict, windows: list[dict], credits: list[dict], now: datetime | None) -> dict | None:
+    candidates = [primary]
+    if provider == "claude":
+        candidates.extend(row for row in windows if isinstance(row, dict) and row.get("provider") == provider
+                          and row.get("window") != primary.get("window") and is_weekly_pool(provider, row.get("window")))
+    eligible = []
+    for row in candidates:
+        severity = burn_severity(row)
+        if severity is None:
+            continue
+        available = usable_credits(credits, provider, str(row.get("window") or ""), now=now)
+        left = remaining_percent(row["used_percent"])
+        # A spare reset relaxes a warning, but exhaustion still needs a human.
+        if left > 0 and burn_relaxation(available, now=now):
+            continue
+        eligible.append({**row, "severity": severity, "resets_available": len(available)})
+    selected = limiting_weekly_pool(eligible)
+    if selected is None:
+        return None
+    window = str(selected.get("window") or "")
+    end = _reset_time(selected["resets_at"]).isoformat()
+    family = "week" if provider == "claude" and is_weekly_pool(provider, window) else window
+    return {
+        "kind": "burn",
+        "provider": provider,
+        "window": window or "week",
+        "severity": selected["severity"],
+        "remaining": remaining_percent(selected["used_percent"]),
+        "used_percent": selected["used_percent"],
+        "hours_to_reset": selected.get("hours_to_reset"),
+        "pace": selected.get("pace"),
+        "projected_final": selected.get("projected_final"),
+        "resets_at": end,
+        "resets_available": selected["resets_available"],
+        "fingerprint": f"burn:{provider}:{family}:{end}",
+    }
 
 
 def items_from_evaluate(
@@ -276,32 +299,11 @@ def items_from_evaluate(
         used = row.get("used_percent")
         remaining = remaining_percent(used if isinstance(used, (int, float)) else None)
         hours_left = row.get("hours_to_reset")
-        severity = burn_severity(row)
-        available = usable_credits(credit_rows or [], provider, window, now=now)
-        relaxed = burn_relaxation(available, now=now)
-        # Burning is fine with spare/expiring resets. Exhaustion still needs a
-        # human to redeem one; never consume a reset automatically.
-        if relaxed and remaining is not None and remaining > 0:
-            severity = None
         reset = _reset_time(row.get("resets_at"))
         resets_at = reset.isoformat() if reset is not None else None
-        if severity is not None:
-            items.append(
-                {
-                    "kind": "burn",
-                    "provider": provider,
-                    "window": window or "week",
-                    "severity": severity,
-                    "remaining": remaining,
-                    "used_percent": used,
-                    "hours_to_reset": hours_left,
-                    "pace": row.get("pace"),
-                    "projected_final": row.get("projected_final"),
-                    "resets_at": resets_at,
-                    "resets_available": len(available),
-                    "fingerprint": f"burn:{provider}:{window}:{resets_at}",
-                }
-            )
+        burn = _burn_alert(provider, row, result.get("windows") or [], credit_rows or [], now)
+        if burn is not None:
+            items.append(burn)
         if (
             include_reset_soon
             and _finite(remaining)
@@ -486,6 +488,7 @@ def _messages(fresh: list[dict[str, Any]], *, logins: dict[str, set[str]], tz: A
         messages.append({
             "kind": "reset", "items": group, "provider": provider, "account": main.get("account"),
             "text": format_refresh(group, logins=logins, tz=tz, marker=marker),
+            "card": refresh_card(group, logins=logins, tz=tz, marker=marker),
         })
     for it in fresh:
         if it.get("kind") == "reset":
@@ -494,6 +497,7 @@ def _messages(fresh: list[dict[str, Any]], *, logins: dict[str, set[str]], tz: A
             "kind": it.get("kind"), "items": [it], "provider": str(it.get("provider")),
             "account": it.get("account"),
             "text": format_alert(it, logins=logins, tz=tz),
+            "card": alert_card(it, logins=logins, tz=tz),
         })
     return messages, silent
 
@@ -545,13 +549,15 @@ def _photo_for(message: dict[str, Any], samples: list[dict[str, Any]], now: date
     return plot_png(samples, message["provider"], message.get("account"), now=now, tz=tz)
 
 
-def deliver_message(text: str, photo: bytes | None) -> str:
-    """Photo with the message as its caption; the plain message when that fails."""
+def deliver_message(text: str, photo: bytes | None, card: str = "") -> str:
+    """Photo with the message as its caption; without it, Lev's card (the caption text if no card)."""
     if photo is not None and len(plain(text)) <= CAPTION_LIMIT:
         status = send_telegram_photo(photo, caption=text, parse_mode="HTML")
         if status == "sent" or status == "skip":
             return status
         print(f"alert photo {status}; sending text", file=sys.stderr)
+    if card:
+        return send_card(card, fallback=text)
     return send_telegram(text, parse_mode="HTML")
 
 
@@ -565,6 +571,7 @@ def run_alerts(
     now: datetime | None = None,
     sender: Callable[[str], str] | None = None,
     photos: bool = True,
+    reset_checker: Callable[[str, str | None, Path | None], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     all_samples = core.load_samples(path if path is not None else samples_path(), all_accounts=True)
     samples = primary_only(all_samples, all_samples)
@@ -603,6 +610,7 @@ def run_alerts(
         "urgent_message": "\n\n".join(_visible(m["text"]) for m in urgent),
         "reset_message": "\n\n".join(m["text"] for m in chat if m["kind"] == "reset"),
         "reset_delivery": "skip",
+        "reset_checks": [],
         "delivery": "skip",
         "email": "skip",
         "urgent": "skip",
@@ -633,15 +641,18 @@ def run_alerts(
 
     _keep(silent)
     statuses: list[str] = []
+    sent_reset_items: list[dict[str, Any]] = []
     for message in chat:
         if sender is not None:
             status = sender(message["text"])
         else:
             photo = _photo_for(message, all_samples, moment, tz) if photos else None
-            status = deliver_message(message["text"], photo)
+            status = deliver_message(message["text"], photo, message.get("card", ""))
         statuses.append(status)
         if message["kind"] == "reset":
             report["reset_delivery"] = status
+            if status == "sent":
+                sent_reset_items.extend(message["items"])
         email = "skip"
         if message["kind"] != "reset":
             email = send_email(plain(message["text"]))
@@ -665,6 +676,10 @@ def run_alerts(
     append_log(log, state_file)
     if marked != (pruned_state.get("sent") or {}):
         save_state({**load_state(state_file), "sent": marked}, state_file)
+    if sent_reset_items:
+        active_checker = reset_checker if reset_checker is not None else (trigger_reset_count_check if sender is None else None)
+        if active_checker is not None:
+            report["reset_checks"] = trigger_for_sent_resets(sent_reset_items, path=path, checker=active_checker)
     # Callers that only look at merged delivery still see a telegram send.
     if report["delivery"] == "skip" and not chat and report["urgent"] == "sent":
         report["delivery"] = "sent"
@@ -692,6 +707,25 @@ def run_after_sample(
         except Exception as exc:  # noqa: BLE001
             report["morning"] = {"error": str(exc)}
             print(f"morning report error: {exc}", file=sys.stderr)
+        try:
+            from ai_quotas.weekly_sanity import run_weekly_sanity
+
+            report["weekly_sanity"] = run_weekly_sanity(path=path)
+        except Exception as exc:  # noqa: BLE001
+            report["weekly_sanity"] = {"error": str(exc)}
+            print(f"weekly summary error: {exc}", file=sys.stderr)
+        # The hub can deliver an additional, private account-scoped review.
+        # Its recipient configuration lives only on the opted-in machine.
+        from ai_quotas.config import section
+        from ai_quotas.paths import database_path
+
+        command = section("telegram").get("private_review_command")
+        if command and (path is None or Path(path).resolve() == database_path().resolve()):
+            try:
+                subprocess.run(command, check=True, timeout=100)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                report["private_review"] = {"error": type(exc).__name__}
+                print(f"private quota review failed: {type(exc).__name__}", file=sys.stderr)
     try:
         report["healthchecks"] = ping_role("sample")
     except Exception as exc:  # noqa: BLE001

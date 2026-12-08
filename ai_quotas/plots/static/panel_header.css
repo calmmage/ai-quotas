@@ -5,6 +5,9 @@
   display:flex; align-items:center; gap:6px; min-width:0; overflow:hidden;
   font-size:16px; line-height:1.25; margin:0 0 1px;
 }
+@media (max-width: 480px) {
+  .panel .phead h2 { flex-wrap:wrap; row-gap:4px; }
+}
 .panel .phead h2 .vendor-name { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .panel .phead h2 .account-name {
   flex:none; font-size:11px; font-weight:500; color:#9ba1ad;
@@ -47,7 +50,9 @@ html.night .panel .sample-status { color:#e5c28d; }
 .panel .check-now, .panel .stale-fix {
   margin:0; padding:3px 8px; border-radius:6px; color:inherit; cursor:pointer;
   font:inherit; font-size:12px; font-weight:650;
+  transition:background-color .12s ease-out, border-color .12s ease-out, transform .1s ease-out;
 }
+.panel .check-now:active, .panel .stale-fix:active { transform:scale(.97); }
 .panel .check-now { border:1px solid #7e7bce; background:rgba(126,123,206,.16); }
 .panel .check-now:hover { background:rgba(126,123,206,.28); }
 .panel .stale-fix { border:1px solid #c87920; background:rgba(200,121,32,.14); }
@@ -76,6 +81,8 @@ html.night .panel .sample-status { color:#e5c28d; }
 .panel .value-details[open] { padding:4px 0 2px; }
 .panel .value-details .subscription-edit { margin:4px 0; }
 .panel .value-details p { margin:5px 0; }
+.panel .value-details .small-plans-notes { margin:6px 0 2px; padding-left:15px; opacity:.82; font-size:11.5px; line-height:1.45; }
+.panel .value-details .small-plans-notes li { margin:2px 0; }
 .panel .credit-balance,
 .panel .reset-reserve {
   display:grid; grid-template-columns:auto auto; align-items:center; column-gap:10px;
@@ -175,7 +182,9 @@ html[data-view=phone] .controls :is(a, button, summary) { font-size:12px; }
   border:0; border-radius:8px; cursor:pointer;
   font:inherit; font-size:14px; font-weight:650;
   background:#5450b9; color:#fff;
+  transition:background-color .12s ease-out, transform .1s ease-out;
 }
+.panel.setup .setup-action:active { transform:scale(.97); }
 .panel.setup .setup-action:hover { background:#6360c8; }
 .panel.setup .setup-action:focus-visible { outline:2px solid #c9c7ff; outline-offset:3px; }
 html.night .panel.setup .setup-action:focus-visible,
@@ -189,7 +198,10 @@ html.night .subscription-dialog { background:#151821; color:#e7e8ec; border-colo
 .subscription-dialog input { display:block; box-sizing:border-box; width:100%; padding:10px; margin-top:4px; border:1px solid #8888; border-radius:6px; background:transparent; color:inherit; font:inherit; }
 .subscription-dialog small { display:block; opacity:.7; }
 .subscription-dialog details { margin-top:16px; }
-.subscription-dialog summary { cursor:pointer; }
+.subscription-dialog summary { list-style:none; display:inline-flex; align-items:center; gap:7px; cursor:pointer; }
+.subscription-dialog summary::-webkit-details-marker { display:none; }
+.subscription-dialog summary::before { content:""; width:5px; height:5px; border-radius:50%; background:currentColor; opacity:.6; transition:transform .14s ease-out, opacity .14s ease-out; }
+.subscription-dialog details[open] > summary::before { opacity:1; transform:scale(1.25); }
 .subscription-preview { padding:10px; background:#8882; border-radius:6px; }
 .subscription-status { font-size:13px; }
 .subscription-dialog a { color:#7879e0; }
@@ -204,24 +216,24 @@ html.night .subscription-actions button[type=submit] { background:#6360c8; borde
 html.night .subscription-dialog pre.setup-cmd { background:#1c212c; }
 .subscription-actions button:disabled { opacity:.5; cursor:wait; }
 
-/* Motion: opacity/transform only, short and unobtrusive; off under reduced motion. */
-.panel { animation: quota-panel-in .32s cubic-bezier(.2,.7,.2,1) both; animation-delay: calc(var(--i, 0) * 45ms); }
-@keyframes quota-panel-in { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
+/* Motion: opacity/transform only, short (<300ms) and unobtrusive; off under reduced motion. */
+.panel { animation: quota-panel-in .22s cubic-bezier(.2,.7,.2,1) both; animation-delay: calc(var(--i, 0) * 35ms); }
+@keyframes quota-panel-in { from { opacity:0; transform:translateY(5px); } to { opacity:1; transform:none; } }
 .panel .chart { position:relative; }
 .panel.loading .chart::before {
   content:""; position:absolute; left:46px; right:14px; top:12px; bottom:36px; border-radius:6px;
   background:currentColor; opacity:.06; animation: quota-shimmer 1.1s ease-in-out infinite alternate;
 }
 @keyframes quota-shimmer { from { opacity:.04; } to { opacity:.10; } }
-.tick { animation: quota-tick .55s ease-out; }
-@keyframes quota-tick { 0% { opacity:1; } 30% { opacity:.35; } 100% { opacity:1; } }
+.tick { animation: quota-tick .26s ease-out; }
+@keyframes quota-tick { 0% { opacity:1; } 35% { opacity:.4; } 100% { opacity:1; } }
 .live { display:inline-flex; align-items:center; gap:6px; margin:4px 0 0; font-size:12px; }
 .live i { width:6px; height:6px; border-radius:50%; background:#319b75; display:inline-block; }
-.live.tick i { animation: quota-pulse .9s ease-out; }
+.live.tick i { animation: quota-pulse .28s ease-out; }
 @keyframes quota-pulse { from { box-shadow:0 0 0 0 rgba(49,155,117,.6); } to { box-shadow:0 0 0 8px rgba(49,155,117,0); } }
 .live.error i { background:#c8563a; }
 @media (prefers-reduced-motion: reduce) {
-  .panel, .tick, .live.tick i, .panel.loading .chart::before { animation:none; }
+  .panel, .tick, .live.tick i, .panel.loading .chart::before, .panel .quota-popover { animation:none; transition:none; }
 }
 .model-limit, .missing-windows, .short-reading, .subscription-note {
   margin: 6px 0;
@@ -249,7 +261,9 @@ html.night .missing-windows { color: #e5c28d; }
   display:inline-grid; flex:none; place-items:center; width:26px; height:26px;
   padding:0; border:0; border-radius:5px; background:transparent;
   color:inherit; opacity:.65; font:16px/1 system-ui,sans-serif; cursor:pointer;
+  transition:background-color .12s ease-out, opacity .12s ease-out, transform .1s ease-out;
 }
+.panel .quota-tip-trigger:active { transform:scale(.95); }
 .panel .quota-tip-trigger:hover, .panel .quota-tip-trigger:focus-visible,
 .panel .quota-tip-trigger[aria-expanded=true] { background:#8882; opacity:1; }
 .panel .quota-tip-trigger:focus-visible { outline:2px solid #5c96ca; outline-offset:-1px; }
@@ -263,11 +277,17 @@ html.night .panel .quota-warning { color:#edbc58; }
   color:#22262c; background:#fff; box-shadow:0 6px 24px #0003;
   font:13px/1.45 system-ui,sans-serif; text-align:left; cursor:auto;
 }
+.panel .quota-popover:popover-open { animation: quota-pop-in .15s cubic-bezier(.2,.8,.2,1); }
+@keyframes quota-pop-in { from { opacity:0; transform:translateY(-3px) scale(.97); } to { opacity:1; transform:none; } }
 html.night .panel .quota-popover { color:#e4e7ed; background:#20232d; border-color:#494e5d; }
 .panel .quota-popover :is(.usage-line,.value-line,.sample-status) {
   white-space:normal; overflow:visible; text-overflow:clip; line-height:1.45;
 }
-.panel .quota-popover .value-details > summary { display:list-item; cursor:pointer; }
+.panel .quota-popover .value-details > summary { list-style:none; display:inline-flex; align-items:center; gap:6px; cursor:pointer; font-weight:500; opacity:.86; transition:opacity .12s ease-out; }
+.panel .quota-popover .value-details > summary::-webkit-details-marker { display:none; }
+.panel .quota-popover .value-details > summary::before { content:""; width:5px; height:5px; border-radius:50%; background:currentColor; opacity:.6; transition:transform .14s ease-out, opacity .14s ease-out; }
+.panel .quota-popover .value-details[open] > summary::before { opacity:1; transform:scale(1.25); }
+.panel .quota-popover .value-details > summary:hover { opacity:1; }
 .panel .quota-popover .value-details { margin:8px 0 0; }
 .panel .quota-popover .reset-reserve:not([hidden]), .panel .quota-popover .credit-balance:not([hidden]) {
   float:none; display:flex; align-items:baseline; flex-wrap:wrap; gap:4px;
@@ -281,3 +301,25 @@ html[data-view=phone] .panel .quota-popover .reset-text :is(.wordy,.reset-extra)
 .panel .quota-popover .stale-actions { margin-top:6px; }
 .panel .quota-popover .quota-reset-summary { margin:0 0 6px; }
 .panel .phead .google-account-picker { margin:2px 0; font-size:11px; }
+
+.panel .quota-tip-trigger.reset-trigger,
+.panel .quota-tip-trigger.reset-check-now {
+  width:auto; padding:0 7px; font:500 11px/1 system-ui,sans-serif;
+  border:1px solid #8885; opacity:1; white-space:nowrap;
+}
+.panel .quota-tip-trigger.reset-check-now { opacity:.82; }
+.panel .quota-tip-trigger.reset-check-now:hover { opacity:1; }
+.inventory-account, .inventory-checked { font-size:11px; opacity:.78; }
+.inventory-heading, .inventory-groups > div { display:flex; align-items:baseline; flex-wrap:wrap; justify-content:space-between; gap:2px 8px; }
+.inventory-heading { margin:3px 0 7px; }
+.inventory-check { color:inherit; background:#8882; border:1px solid #8885; border-radius:4px; padding:3px 8px; cursor:pointer; }
+.inventory-groups > div { padding:4px 0; border-top:1px solid #8884; }
+.inventory-groups time { font-variant-numeric:tabular-nums; }
+.inventory-status { overflow-wrap:anywhere; }
+
+.google-billing-row .billing-price { justify-self:end; align-self:start; cursor:pointer; font:inherit; font-weight:600; color:inherit; background:transparent; border:0; padding:2px 4px; border-radius:4px; text-decoration:underline dotted; text-underline-offset:3px; transition:background-color .12s ease-out; }
+.google-billing-row .billing-price:hover, .google-billing-row .billing-price:focus-visible { background:#8883; text-decoration-style:solid; }
+.billing-dialog fieldset { border:0; padding:0; margin:0; min-width:0; }
+.billing-dialog .billing-pair { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+.billing-dialog select, .billing-dialog textarea { display:block; box-sizing:border-box; width:100%; padding:10px; margin-top:4px; color:inherit; background:transparent; border:1px solid #8888; border-radius:6px; font:inherit; }
+.billing-dialog label[hidden] { display:none; }

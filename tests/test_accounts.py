@@ -142,7 +142,7 @@ def test_migration_v3_to_v4_adds_account_device_columns_and_index(tmp_path):
     append_samples(db, [_q(NOW, 50.0, account=ALICE)])
     append_reset_credits(db, [{**credit_row(_ts(NOW), "codex", credit_id="c1", account=ALICE),
                                "device": "example-mac"}])
-    assert schema_version(db) == SCHEMA_VERSION == 4
+    assert schema_version(db) == SCHEMA_VERSION == 5
     with sqlite3.connect(db) as conn:
         for table in ("quota_samples", "reset_credits"):
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
@@ -160,7 +160,7 @@ def test_migration_is_idempotent(tmp_path):
     _v3_database(db)
     append_samples(db, [_q(NOW, 1.0)])
     append_samples(db, [_q(NOW, 2.0)])
-    assert schema_version(db) == 4
+    assert schema_version(db) == 5
     assert len(load_samples(db)) == 3
 
 
@@ -578,6 +578,44 @@ def test_claude_extra_login_with_live_token_is_sampled(tmp_path, monkeypatch):
     rows = claude.snapshot(_ts(NOW), homes=[home])
     week = [r for r in rows if r.get("window") == "week"]
     assert [(r["account"], r["account_default"]) for r in week] == [(ALICE, True), (BOB, False)]
+
+
+def test_claude_expired_orca_home_does_not_skip_fresh_profile_home(tmp_path, monkeypatch):
+    from ai_quotas.adapters import claude
+
+    orca_home = tmp_path / "orca" / "auth"
+    orca_home.mkdir(parents=True)
+    (orca_home / claude.ORCA_MARKER).write_text("acct-id\n")
+    (orca_home / "oauth-account.json").write_text(json.dumps({"emailAddress": BOB}))
+
+    prof_home = tmp_path / "profiles" / "shared"
+    prof_home.mkdir(parents=True)
+    (prof_home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": BOB}}))
+    fresh_ms = (datetime.now(timezone.utc) + timedelta(hours=5)).timestamp() * 1000
+    expired_ms = (datetime.now(timezone.utc) - timedelta(days=10)).timestamp() * 1000
+    (prof_home / ".credentials.json").write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "bob-fresh", "expiresAt": fresh_ms, "subscriptionType": "max"}})
+    )
+
+    def keychain(service=claude.KEYCHAIN_SERVICE, account=None):
+        if service == claude.ORCA_KEYCHAIN_SERVICE:
+            return {"accessToken": "bob-expired", "expiresAt": expired_ms}
+        if service == claude.KEYCHAIN_SERVICE:
+            return {"accessToken": "alice-tok"}
+        return None
+
+    monkeypatch.setattr(claude, "_read_keychain_oauth", keychain)
+    monkeypatch.setattr(claude, "_get_access_token", lambda: ("alice-tok", "max"))
+    emails = {"alice-tok": ALICE, "bob-fresh": BOB}
+    monkeypatch.setattr(
+        claude, "_fetch_usage",
+        lambda token, url=claude.USAGE_URL: {"account": {"email": emails[token]}}
+        if url == claude.PROFILE_URL else _claude_usage(),
+    )
+    rows = claude.snapshot(_ts(NOW), homes=[orca_home, prof_home])
+    bob_rows = [r for r in rows if r.get("account") == BOB and r.get("kind") != "reset_credit"]
+    assert any(r.get("window") == "week" and r.get("status") == "ok" for r in bob_rows)
+    assert not any(r.get("status") == "unavailable" for r in bob_rows)
 
 
 def test_grok_rows_carry_the_auth_entry_email(tmp_path, monkeypatch):

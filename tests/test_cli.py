@@ -72,7 +72,7 @@ def test_cli_offline_table(multi_path: Path):
     out = proc.stdout
     assert "AI SUBSCRIPTION QUOTA" in out
     assert "Claude" in out or "claude" in out.lower()
-    assert "used" in out.lower() or "%" in out
+    assert "remains" in out and "spent" in out
 
 
 def test_cli_json_display_model(multi_path: Path):

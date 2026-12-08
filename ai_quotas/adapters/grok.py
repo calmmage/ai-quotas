@@ -239,17 +239,16 @@ def _maybe_heal_from_live_cli(configured: Path) -> str | None:
     return f"copied live CLI auth ({live}) onto stale same-account copy ({configured})"
 
 
-def _load_auth_entry() -> dict[str, Any]:
-    path = auth_path()
-    raw = _load_auth_file(path)
+def _load_auth_entry(path: Path | None = None) -> dict[str, Any]:
+    raw = _load_auth_file(path or auth_path())
     _, entry = _entry_key_and_value(raw)
     return entry
 
 
-def _auth_account() -> str | None:
+def _auth_account(path: Path | None = None) -> str | None:
     """Email stored with the OIDC entry in the configured auth file."""
     try:
-        return normalize_account(_load_auth_entry().get("email"))
+        return normalize_account(_load_auth_entry(path).get("email"))
     except Exception:
         return None
 

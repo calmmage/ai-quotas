@@ -78,15 +78,18 @@ AI_QUOTAS_SAMPLES=tests/fixtures/multi.jsonl uv run ai-quotas --no-refresh
 
 | Surface | Command |
 |---------|---------|
-| **Table** | `uv run ai-quotas` — used% · burn vs need · reset ETA · color pace |
+| **Table** | `uv run ai-quotas` — one main quota per agent/account: **remains** · spent% · reset ETA · reading age. `-r` fetches now; `--full` adds secondary quotas and burn rates. |
 | **Dash** | `make dash` — one-off foreground server. Live agent: `make start` / `make restart` / `make deploy` |
 | **Verdicts** | `uv run ai-quotas verdicts` — `STOP` / `WARN` / `OK` (exit 2 / 1 / 0) |
+| **Advice** | `uv run ai-quotas advice` — which models need more usage, over every account, pool and banked reset. `--gate` prints only at the first AI launch of the day, after a 6h pause, or after a reset. Coloured columns on a terminal; `--color always` when the output is captured. |
 | **Alerts** | Telegram when you are **burning** a still-high bar, or a **reset is soon** with leftover quota |
 | **Spend** | `uv run ai-quotas spend` — local session tokens/$ (Claude / Codex / Grok logs) |
 | **Automation** | `make install-automation` — sample every 30m + dash KeepAlive + weekly spend check |
 | **Samplers** | `make login PROVIDER=claude NAME=work` — a login that keeps itself fresh, sampled here or on a server ([docs/SAMPLERS.md](docs/SAMPLERS.md)) |
 
-The default 2×2 is **Claude / Codex / Grok / Gemini**. Gemini is a drop-in extra adapter (`AI_QUOTAS_EXTRA_ADAPTERS`). OpenRouter is a built-in adapter, shown with `--full`, not on that 2×2. That Gemini card is titled Antigravity and draws two buckets, Gemini and Claude+GPT, each as a week line and a 5h line. When the adapter has a reading, the separate Orca Antigravity card is hidden.
+In a terminal, **remains** is bold cyan and **spent** is dim; `petr.b.lavrov` rows and credit lines are bold on a soft slate background. The default table shows the weekly Claude, Codex, Grok and Gemini quotas. Fable, Argon and short windows remain collected and available with `--full`.
+
+The default 2×2 is **Claude / Codex / Grok / Gemini**. Gemini is a drop-in extra adapter (`AI_QUOTAS_EXTRA_ADAPTERS`). OpenRouter is a built-in adapter, shown with `--full`, not on that 2×2. The Gemini card draws Gemini week and 5h (Antigravity's Claude+GPT bucket is excluded). When the adapter has a reading, the separate Orca Antigravity card is hidden.
 
 ## Give this to an agent
 

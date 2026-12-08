@@ -191,7 +191,7 @@ def test_pick_harness_skips_stop_and_warn_prefers_grok():
     assert picked["harness"] == "grok"
     skipped = {row["harness"]: row["verdict"] for row in picked["skipped"]}
     assert skipped["codex"] == "STOP"
-    assert skipped["claude"] == "STOP"  # week_fable, not the green 5h/week
+    assert "claude" not in skipped  # Fable exhaustion does not close the general Claude week
     prefer_codex = core.pick_harness(result, prefer="codex")
     assert prefer_codex["harness"] == "grok"  # prefer is ignored when STOP
 
@@ -277,3 +277,63 @@ def test_genuine_zero_ok():
         "status": "ok",
     }
     assert core.ok_numeric(row) is True
+
+
+def test_verdict_for_short_5h_window_thresholds_and_exhaustion():
+    # Single sample at 100% with time remaining -> STOP even with null burn
+    assert core.verdict_for(100.0, None, None, 4.0, window_hours=5.0) == "STOP"
+    # Expired reset -> does not falsely stay STOP even with non-null burn
+    assert core.verdict_for(100.0, None, None, 0.0, window_hours=5.0) == "OK"
+    assert core.verdict_for(100.0, 2.0, 100.0, 0.0, window_hours=5.0) == "OK"
+    # Proportional thresholds for 5h (~0.714h STOP, ~1.429h WARN)
+    assert core.verdict_for(90.0, None, None, 2.0, window_hours=5.0) == "STOP"
+    assert core.verdict_for(90.0, None, None, 0.3, window_hours=5.0) == "OK"
+    assert core.verdict_for(70.0, None, None, 3.0, window_hours=5.0) == "WARN"
+    assert core.verdict_for(70.0, None, None, 1.0, window_hours=5.0) == "OK"
+
+
+def test_pick_harness_skips_active_5h_stop_and_warn_and_ignores_stale_or_expired():
+    base = [
+        {"provider": "grok", "window": "week", "verdict": "OK", "used_percent": 30.0},
+        {"provider": "claude", "window": "week", "verdict": "OK", "used_percent": 10.0},
+        {"provider": "codex", "window": "week", "verdict": "OK", "used_percent": 20.0},
+    ]
+    # Claude active 5h STOP blocks claude despite low week (10%); codex has 5h WARN -> grok picked
+    res = {"windows": [
+        *base,
+        {"provider": "claude", "window": "5h", "verdict": "STOP", "used_percent": 100.0, "hours_to_reset": 1.5},
+        {"provider": "codex", "window": "5h", "verdict": "WARN", "used_percent": 70.0, "hours_to_reset": 3.0},
+    ]}
+    picked = core.pick_harness(res)
+    assert picked["harness"] == "grok"
+    skipped = {row["harness"]: row for row in picked["skipped"]}
+    assert (skipped["claude"]["window"], skipped["claude"]["verdict"]) == ("5h", "STOP")
+    assert (skipped["codex"]["window"], skipped["codex"]["verdict"]) == ("5h", "WARN")
+
+    # Expired 5h (hours_to_reset=0) and UNKNOWN 5h do not falsely block valid weekly windows
+    expired_and_unknown = {"windows": [
+        *base,
+        {"provider": "claude", "window": "5h", "verdict": "STOP", "used_percent": 100.0, "hours_to_reset": 0.0},
+        {"provider": "codex", "window": "5h", "verdict": "UNKNOWN", "used_percent": None, "hours_to_reset": None},
+    ]}
+    assert core.pick_harness(expired_and_unknown)["harness"] == "claude"
+
+    # Scoped AGY 5h: 5h_gemini_flash blocks gemini-flash without blocking gemini-argon
+    agy_scoped = {"windows": [
+        {"provider": "agy", "window": "week_gemini_flash", "verdict": "OK", "used_percent": 5.0},
+        {"provider": "agy", "window": "5h_gemini_flash", "verdict": "STOP", "used_percent": 100.0, "hours_to_reset": 2.0},
+        {"provider": "agy", "window": "week_gemini_argon", "verdict": "OK", "used_percent": 15.0},
+        {"provider": "agy", "window": "5h_gemini_argon", "verdict": "OK", "used_percent": 0.0, "hours_to_reset": 5.0},
+    ]}
+    picked_agy = core.pick_harness(agy_scoped, candidates=("gemini-flash", "gemini-argon"))
+    assert picked_agy["harness"] == "gemini-argon"
+
+
+def test_skipped_row_formats_unknown_percent_and_5h_reset_eta():
+    row_unknown = core._skipped_row("claude", {"window": "week", "verdict": "UNKNOWN", "used_percent": None})
+    assert row_unknown["reason"] == "week UNKNOWN"
+    row_5h = core._skipped_row(
+        "claude", {"window": "5h", "verdict": "STOP", "used_percent": 100.0, "hours_to_reset": 1.5},
+    )
+    assert row_5h["reason"] == "5h STOP 100.0% (resets in 1h 30m)"
+    assert row_5h["hours_to_reset"] == 1.5

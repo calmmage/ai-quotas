@@ -38,7 +38,7 @@ def test_reset_notifications_reach_each_account_once_and_retry(tmp_path, monkeyp
     assert delivered["delivery"] == "sent"
     # One message per login; the login is named because two are connected.
     assert [m.split("\n")[0] for m in sent] == [
-        "scheduled quota refresh · Claude · first", "scheduled quota refresh · Claude · second"]
+        "<b>scheduled quota refresh · Claude · first</b>", "<b>scheduled quota refresh · Claude · second</b>"]
     assert run()["new"] == 0
 
 
@@ -74,7 +74,7 @@ def test_reset_color_is_previous_period_consumption(tmp_path, window, period, us
     assert item["color"] == color
     assert color in report["reset_message"]
     assert "used before refresh" in report["reset_message"]
-    assert report["reset_message"].startswith("scheduled quota refresh · Claude\n")
+    assert report["reset_message"].startswith("<b>scheduled quota refresh · Claude</b>\n")
 
 
 def test_different_account_colors_remain_visible_in_one_message(tmp_path):
@@ -86,7 +86,7 @@ def test_different_account_colors_remain_visible_in_one_message(tmp_path):
     messages = report["messages"]
     assert len(messages) == 3
     for login, line in [("green", "🟢 90% used"), ("yellow", "🟡 60% used"), ("red", "🔴 20% used")]:
-        message = next(m for m in messages if m.startswith(f"scheduled quota refresh · Claude · {login}\n"))
+        message = next(m for m in messages if m.startswith(f"<b>scheduled quota refresh · Claude · {login}</b>\n"))
         assert message.split("\n")[1].startswith(line)
 
 
@@ -107,7 +107,7 @@ def test_custom_emoji_ids_wrap_correct_fallback_without_escaping_tags(tmp_path, 
                                 used_before_reset=used, remaining=100, observed_at=NOW.isoformat())],
                           logins=logins, tz=ZoneInfo("Europe/Moscow"), marker=reset_marker(used))
     assert f'<tg-emoji emoji-id="{emoji_id}">{fallback}</tg-emoji>' in text
-    assert text.startswith('scheduled quota refresh · Claude · a&amp;b\n')
+    assert text.startswith('<b>scheduled quota refresh · Claude · a&amp;b</b>\n')
     assert '&lt;tg-emoji' not in text
 
 

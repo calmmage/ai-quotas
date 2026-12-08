@@ -264,7 +264,17 @@ function quotaOrderCharts(charts, panels, grid) {
   const setupGrid = document.getElementById('setup-grid');
   // A refresh during a drag must not yank panels back; the drop saves the order.
   const dragging = document.documentElement.classList.contains('quota-dragging');
-  charts.forEach((c, i) => {
+  const availability = grid.querySelector('.availability-panel');
+  const ordered = [...charts];
+  if (availability) {
+    const saved = quotaSavedOrder();
+    const idx = saved.indexOf(availability.dataset.vendor);
+    const vendorRank = quotaOrderRank();
+    const slot = ordered.findIndex(c => c.kind === 'setup' ||
+      Math.min(...quotaPanelOrderVendors(panels[rank.get(c.vendor)]).map(vendorRank)) >= idx);
+    ordered.splice(slot < 0 ? ordered.length : slot, 0, {section: availability, vendor: availability.dataset.vendor});
+  }
+  ordered.forEach((c, i) => {
     c.section.style.setProperty('--i', String(i));
     c.section.dataset.vendor = c.vendor;
     const target = c.kind === 'setup' ? setupGrid : grid;
@@ -401,6 +411,7 @@ function quotaEnableReorder(grid) {
     const vendorRank = quotaOrderRank();
     const byVendor = new Map((window._quotaPanels || []).map(p => [p.vendor, p]));
     const order = panels().flatMap(el => {
+      if (el.classList.contains("availability-panel")) return [el.dataset.vendor];
       const panel = byVendor.get(el.dataset.vendor);
       return panel ? [...quotaPanelOrderVendors(panel)].sort((a, b) => vendorRank(a) - vendorRank(b)) : [];
     });

@@ -10,7 +10,7 @@ __VIEW_MODE_JS__
      plotly-basic (scatter/bar/pie, ~1 MB) is enough for line traces + shapes; the
      full bundle is 4.5 MB. -->
 <link rel="icon" href="data:,">
-<link rel="preload" href="../__PANELS_NAME__" as="fetch" crossorigin>
+<link rel="preload" href="../__PANELS_NAME__.gz" as="fetch" crossorigin>
 <script defer src="../vendor/plotly-basic-2.35.2.min.js"></script>
 <style>
 :root { --gap: 10px; --pad: 10px;
@@ -27,8 +27,8 @@ header {
 header .title-block { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 14px; }
 header .title-block > * { margin:0; }
 header h1 { font-size:16px; margin:0; font-weight:650; }
-header .info { display:inline-block; width:14px; height:14px; line-height:14px; margin-left:6px; border:1px solid #4a4a4a; border-radius:50%; color:#4a4a4a; font-size:10px; font-weight:600; text-align:center; vertical-align:2px; cursor:help; }
-header .info:hover, header .info:focus { color:#222; border-color:#222; }
+header .info { display:inline-block; width:14px; height:14px; line-height:14px; margin-left:6px; border:1px solid #4a4a4a; border-radius:50%; color:#4a4a4a; font-size:10px; font-weight:600; text-align:center; vertical-align:2px; cursor:pointer; transition:color .12s ease-out, border-color .12s ease-out, background-color .12s ease-out; }
+header .info:hover, header .info:focus { color:#222; border-color:#222; background:rgba(0,0,0,.05); }
 header .live { color:#4a4a4a; }
 .controls { display:flex; align-items:center; gap:8px; font-size:13px; }
 .controls .range-controls { display:inline-flex; align-items:center; gap:8px; }
@@ -39,6 +39,15 @@ header .live { color:#4a4a4a; }
   min-width:2.2rem; height:2rem; border:1px solid #ccc; background:#fff; border-radius:6px;
   cursor:pointer; font:inherit; font-weight:600;
 }
+.controls button { transition:border-color .1s ease-out, background-color .1s ease-out, transform .1s ease-out; }
+@media (hover:hover) {
+  .controls button:not(.active):not(:disabled):hover { border-color:#8a8f98; background:#f2f4f8; }
+  .controls button.active:not(:disabled):hover { background:#333; border-color:#333; }
+  .controls select:hover { border-color:#8a8f98; }
+}
+.controls select { transition:border-color .12s ease-out; }
+.controls button:not(:disabled):active { transform:scale(.97); }
+.controls button:disabled { cursor:progress; opacity:.65; }
 .controls button.active { background:#1a1a1a; color:#fff; border-color:#1a1a1a; }
 .controls a.nav {
   display:inline-flex; align-items:center; height:2rem; padding:0 10px;
@@ -52,6 +61,10 @@ header .live { color:#4a4a4a; }
 .panel {
   background:#fff; border:1px solid #e5e5e0; border-radius:10px; overflow:hidden;
   display:flex; flex-direction:column; min-width:0;
+  transition:border-color .12s ease-out;
+}
+@media (hover:hover) {
+  .panel:hover { border-color:#c6ccd6; }
 }
 .panel header.phead {
   position:static; border:0; background:transparent; padding:10px 12px 0;
@@ -81,6 +94,9 @@ __PANEL_HEADER_CSS__
 __RANGE_NAV_CSS__
 __LAYOUT_CSS__
 __NAVIGATION_CSS__
+__AVAILABILITY_CSS__
+__SANITY_ALERTS_CSS__
+__SUBSCRIPTIONS_TAB_CSS__
 /* Day shell is white. Shared header greys that pass on the night board fail here. */
 .panel .phead h2 .account-name { color:#3f4754; background:#eef0f2; border-color:#c5cad3; }
 .panel .sample-status { color:#8a4e08; }
@@ -97,46 +113,45 @@ __NAVIGATION_CSS__
   <div class="controls">
     <span class="range-controls" hidden>
     <label>range</label>
-    <button type="button" data-span="7" class="active">1w</button>
-    <button type="button" data-span="30">1m</button>
-    <button type="button" data-span="90">1q</button>
-    <button type="button" data-span="0">all</button>
+    <button type="button" data-span="7" class="active" title="Show last 7 days">1w</button>
+    <button type="button" data-span="30" title="Show last 30 days">1m</button>
+    <button type="button" data-span="90" title="Show last 90 days">1q</button>
+    <button type="button" data-span="0" title="Show full history">all</button>
     <span class="range-note" title="Drag the window below to pan; drag its handles to zoom." hidden>window below · handles zoom</span>
     </span>
+    <button type="button" data-refresh-resets title="Refresh Claude &amp; Codex reset info">Refresh reset info</button>
     <button type="button" data-session-toggle aria-pressed="false" title="5-hour readings are always collected. Show them as dim lines.">Show 5h quotas</button>
     <details class="layout-controls">
-      <summary>Layout</summary>
+      <summary title="Plot height, columns, width, token overlay · drag a plot header to reorder">Layout</summary>
       <div class="layout-options">
         <div><label class="size-label" for="layout-height">Plot height <output data-layout-height-output>Fit</output></label>
-          <input id="layout-height" data-layout-height type="range" min="120" max="900" step="10" value="300">
-          <label class="auto-height"><input type="checkbox" data-layout-auto checked>Fit plots to screen</label>
+          <input id="layout-height" data-layout-height type="range" min="120" max="900" step="10" value="300" title="Manual plot height in pixels">
+          <label class="auto-height" title="Auto-size rows so plots fit neatly on screen"><input type="checkbox" data-layout-auto checked title="Auto-size rows so plots fit neatly on screen">Fit plots to screen</label>
         </div>
         <fieldset><legend>Plots per row</legend><div class="column-options">
-          <button type="button" data-cols="1">1</button>
-          <button type="button" data-cols="2" class="active">2</button>
-          <button type="button" data-cols="3">3</button>
-          <button type="button" data-cols="4">4</button>
+          <button type="button" data-cols="1" title="1 plot per row">1</button>
+          <button type="button" data-cols="2" class="active" title="2 plots per row">2</button>
+          <button type="button" data-cols="3" title="3 plots per row">3</button>
+          <button type="button" data-cols="4" title="4 plots per row">4</button>
         </div></fieldset>
-        <p class="layout-hint">Drag a plot by its header to reorder.</p>
         <div><label class="size-label" for="layout-width">Dashboard width <output data-layout-width-output>100%</output></label>
-          <input id="layout-width" data-layout-width type="range" min="50" max="100" step="5" value="100">
+          <input id="layout-width" data-layout-width type="range" min="50" max="100" step="5" value="100" title="Horizontal width of the plot grid">
         </div>
         <div><label class="size-label" for="layout-tokens">Token activity</label>
-          <select id="layout-tokens" data-layout-tokens>
+          <select id="layout-tokens" data-layout-tokens title="Recorded tokens per calendar day (relative to busiest visible day, including cached tokens)">
             <option value="hidden">Hidden</option><option value="background">Behind plot</option><option value="strip">Separate strip</option>
           </select>
-          <p class="token-help">Recorded tokens per calendar day, including cached tokens when reported. Height is relative to the busiest visible day, separate from quota %. Missing activity does not prove zero usage.</p>
         </div>
-        <button type="button" data-layout-reset>Reset layout</button>
+        <button type="button" data-layout-reset title="Restore default height, columns, width and order">Reset layout</button>
       </div>
     </details>
     <label>mode</label>
-    <button type="button" data-theme="day">day</button>
-    <button type="button" data-theme="night">night</button>
+    <button type="button" data-theme="day" title="Light theme (Plotly)">day</button>
+    <button type="button" data-theme="night" title="Dark theme (uPlot)">night</button>
   </div>
 </header>
 <div id="grid"></div>
-<details id="provider-setup" class="provider-setup" hidden><summary>Add providers</summary><div id="setup-grid"></div></details>
+<details id="provider-setup" class="provider-setup" hidden><summary title="Show setup instructions for unconfigured providers">Add providers</summary><div id="setup-grid"></div></details>
 <div id="empty" class="empty-state" hidden></div>
 <aside id="range-nav" class="range-nav" hidden></aside>
 <script>
@@ -162,7 +177,8 @@ function hoverExtra(s, y, index) {
   const share = typeof s.share === 'number' ? s.share : 1;
   const shown = usd ? y / 100 * usd * share : 0;
   if (Math.abs(shown) >= 0.5) bits.push(`estimated value $${shown.toFixed(0)}`);
-  if (s.tokens_per_pct) bits.push(fmtTok(y * s.tokens_per_pct));
+  const tokTxt = typeof quotaHoverTokenText === 'function' ? quotaHoverTokenText(s, y) : (s.tokens_per_pct ? fmtTok(y * s.tokens_per_pct) : '');
+  if (tokTxt) bits.push(tokTxt);
   return bits.join(' · ');
 }
 function esc(s) {
@@ -335,12 +351,79 @@ function buildFigure(p, width, height, plotHeight) {
   // from the last paint (a wrapped legend makes it shorter than the margins
   // say); it only places the invisible hover square on the pill.
   const plotH = Math.max(60, plotHeight || height - 72);
+  // Red dead zone when latest data is missing >4h and account is signed out.
+  const dz = quotaDeadZone(p);
+  if (dz && dz.end > vmin && dz.start < vmax) {
+    const a = Math.max(dz.start, vmin), b = Math.min(dz.end, vmax);
+    const pxSpan = px(b) - px(a);
+    shapes.push({
+      type: 'rect', x0: new Date(a * 1000), x1: new Date(b * 1000), y0: 0, y1: 1, yref: 'paper',
+      fillcolor: 'rgba(217, 45, 32, 0.11)', line: { width: 0 }, layer: 'above',
+    });
+    if (pxSpan > 2) {
+      const h = plotH;
+      for (let off = -h; off < pxSpan; off += 14) {
+        const s0 = Math.max(0, -off / h);
+        const s1 = Math.min(1, (pxSpan - off) / h);
+        if (!(s1 > s0)) continue;
+        const t0 = a + ((off + s0 * h) / pxSpan) * (b - a);
+        const t1 = a + ((off + s1 * h) / pxSpan) * (b - a);
+        shapes.push({
+          type: 'line', x0: new Date(t0 * 1000), x1: new Date(t1 * 1000),
+          y0: s0, y1: s1, yref: 'paper',
+          line: { color: 'rgba(217, 45, 32, 0.36)', width: 1.3 }, layer: 'above',
+        });
+      }
+    }
+    if (dz.start >= vmin && dz.start <= vmax) {
+      shapes.push({
+        type: 'line', x0: new Date(dz.start * 1000), x1: new Date(dz.start * 1000),
+        y0: 0, y1: 1, yref: 'paper', line: { color: '#d92d20', width: 2 }, layer: 'above',
+      });
+    }
+    if (dz.end >= vmin && dz.end <= vmax) {
+      shapes.push({
+        type: 'line', x0: new Date(dz.end * 1000), x1: new Date(dz.end * 1000),
+        y0: 0, y1: 1, yref: 'paper', line: { color: '#d92d20', width: 2 }, layer: 'above',
+      });
+    }
+    if (pxSpan >= 96) {
+      annotations.push({
+        x: new Date(((a + b) / 2) * 1000), y: 0.96, yref: 'paper',
+        xanchor: 'center', yanchor: 'top', showarrow: false,
+        text: 'Signed out · no data',
+        hovertext: esc(`No data · signed out · ${dz.reason}`),
+        font: { size: 10, color: '#b42318' },
+        bgcolor: 'rgba(254, 242, 242, 0.94)', bordercolor: '#d92d20', borderwidth: 1, borderpad: 4,
+      });
+    }
+  }
+  const maxPillRows = Math.max(2, Math.min(4, Math.floor(0.6 * plotH / QUOTA_PILL_ROW_PX)));
   const pillRows = quotaPillRows(
     resets.map(r => ({x: px(r.t), w: quotaPlanPillWidth(r.pill || r.label)})),
     // two rows even on a 65px phone plot: covered lines beat unreadable pills
-    Math.max(2, Math.min(4, Math.floor(0.6 * plotH / QUOTA_PILL_ROW_PX))),
+    maxPillRows,
   );
+  // Stacked panels can place multiple resets on the same band baseline; stagger per band too.
+  const stackRowByIdx = new Map();
+  if (p.stacked) {
+    const byBand = new Map();
+    resets.forEach((r, i) => {
+      if (!r.stack_bounds) return;
+      const key = Math.round(r.stack_bounds[0]);
+      if (!byBand.has(key)) byBand.set(key, []);
+      byBand.get(key).push(i);
+    });
+    byBand.forEach(idxs => {
+      const rows = quotaPillRows(
+        idxs.map(i => ({x: px(resets[i].t), w: quotaPlanPillWidth(resets[i].pill || resets[i].label)})),
+        maxPillRows,
+      );
+      idxs.forEach((idx, j) => stackRowByIdx.set(idx, rows[j]));
+    });
+  }
   const pillBottom = i => 2 + pillRows[i] * QUOTA_PILL_ROW_PX;  // px above the axis
+  const stackShift = i => 2 + (stackRowByIdx.get(i) || 0) * QUOTA_PILL_ROW_PX;
   resets.forEach((r, i) => {
     if (r.t < vmin || r.t > vmax) return;
     const x = new Date(r.t * 1000);
@@ -354,9 +437,10 @@ function buildFigure(p, width, height, plotHeight) {
       type: 'line', x0: x, x1: x, y0:r.stack_bounds?r.stack_bounds[0]:0, y1:r.stack_bounds?r.stack_bounds[1]:1, yref:r.stack_bounds?'y':'paper',
       line: { color: r.line_color, width: 1.8, dash: 'dash' },
     });
+    const yShiftPx = r.stack_bounds ? stackShift(i) : pillBottom(i);
     annotations.push({
-      x, y:0, yref:'paper', yshift: pillBottom(i),
-      ...(r.stack_bounds?{y:r.stack_bounds[0],yref:'y',yshift:2}:{}),
+      x, y:0, yref:'paper', yshift: yShiftPx,
+      ...(r.stack_bounds?{y:r.stack_bounds[0],yref:'y',yshift:yShiftPx}:{}),
       text: pill, showarrow: false,
       font: { size: 10, color: r.edge },
       bgcolor: r.face, bordercolor: r.edge, borderwidth: 1, borderpad: 4,
@@ -365,7 +449,7 @@ function buildFigure(p, width, height, plotHeight) {
     traces.push({
       x: [x],
       // the pill's middle, in axis units (range -2..102)
-      y: [r.stack_bounds?r.stack_bounds[0]+p.stack_capacity*100*13/plotH:k*(-2+104*(pillBottom(i)+11)/plotH)],
+      y: [r.stack_bounds?r.stack_bounds[0]+p.stack_capacity*100*(yShiftPx+11)/plotH:k*(-2+104*(pillBottom(i)+11)/plotH)],
       mode: 'markers+text',
       text: [pill],
       textposition: 'middle right',
@@ -518,7 +602,7 @@ function setCols(cols, persist) {
     return;
   }
   const want = preferredCols();
-  const count = plots.filter(c => c.kind !== 'setup').length;
+  const count = plots.filter(c => c.kind !== 'setup').length + Number(!!grid.querySelector('.availability-panel'));
   const applied = layout.columns(Math.max(1, count || want), grid.clientWidth || window.innerWidth);
   document.documentElement.style.setProperty('--cols', String(applied));
   layout.size(grid, count, applied, autoPanelHeight(applied));
@@ -560,7 +644,7 @@ function fillSetup(c, p) {
     <h2>${esc(p.vendor)}</h2>
     <p class="setup-status">${esc(setup.status || 'This vendor is not configured')}</p>
     <p class="setup-copy">${esc(setup.body || 'Sign in, then collect a sample to plot remaining percent.')}</p>
-    <button type="button" class="setup-action">Set it up</button>
+    <button type="button" class="setup-action" title="Configure credentials for this vendor">Set it up</button>
   </div>`;
   if (c.head.innerHTML !== html) c.head.innerHTML = html;
   const btn = c.head.querySelector('.setup-action');
@@ -571,7 +655,7 @@ function fillPanel(c, p) {
   c.panel = p;
   // header markup only changes when the subscription state does; keeping it
   // preserves an open <details> across refreshes
-  const headSig = [p.vendor, quotaDisplayTitle(p), quotaAccountUsername(p), p.subscription.provider, p.subscription.monthly_usd == null, p.subscription.basis, p.google_pools?.join()].join('|');
+  const headSig = [p.vendor, quotaDisplayTitle(p), quotaAccountUsername(p), p.subscription.provider, p.subscription.monthly_usd == null, p.subscription.basis, p.google_pools?.join(),p.reset_inventory?.account].join('|');
   if (c.headSig !== headSig) { c.head.innerHTML = quotaHeader(p); bindQuotaPopovers(c.head); c.headSig = headSig; }
 
 }
@@ -633,6 +717,7 @@ function syncVisible(panels) {
 function render(data) {
   window._quotaRawData = data;
   quotaNavigationUpdate(data);
+  renderAvailability(grid, data.panels);
   data = {...data, panels:quotaScalePanels(quotaStackedPanels(data), data.panels)};
   window._quotaPanels = data.panels;
   const visible = syncVisible(data.panels);
@@ -702,6 +787,11 @@ function boot() {
 }
 __STACKED_JS__
 __SCALED_JS__
+__SMALL_PLANS_JS__
+__SUBSCRIPTIONS_TAB_JS__
 __NAVIGATION_JS__
+__HOME_TILES_JS__
+__AVAILABILITY_JS__
+__SANITY_ALERTS_JS__
 boot();
 </script></body></html>

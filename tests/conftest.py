@@ -17,6 +17,12 @@ def isolate_subscription_config(tmp_path: Path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolate_feed(monkeypatch):
+    """Never reach the real quiet «AI quotas» Telegram feed from a test."""
+    monkeypatch.setattr("ai_quotas.feed_route.route", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def isolate_accounts(tmp_path: Path, monkeypatch):
     """No real extra logins (Orca account dirs), pins, or hostname in tests."""
     import os

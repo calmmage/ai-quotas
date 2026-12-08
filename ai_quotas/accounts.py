@@ -212,10 +212,21 @@ def latest_source(rows: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
     if relogin:
         out["relogin"] = relogin
     # Why the panel went stale: the newest row failed after the last answer.
+    # A borrowed failure within 90 minutes of a healthy owned reading must not
+    # poison the panel (docs/SAMPLERS.md: owned and borrowed fallback rule).
     if best_any is not None and not _answered(best_any[1]) and (best is None or best_any[0] > best[0]):
-        reason = str(best_any[1].get("reason") or "").strip()
-        if reason:
-            out["failing"] = reason[:240]
+        shadowed_by_owned = (
+            best_any[1].get("source") != "owned"
+            and best is not None
+            and best[1].get("source") == "owned"
+            and best_owned is not None
+            and _answered(best_owned[1])
+            and (best_any[0] - best[0]).total_seconds() <= 90 * 60
+        )
+        if not shadowed_by_owned:
+            reason = str(best_any[1].get("reason") or "").strip()
+            if reason:
+                out["failing"] = reason[:240]
     return out
 
 
