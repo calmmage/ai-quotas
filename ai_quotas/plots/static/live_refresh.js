@@ -43,9 +43,13 @@ function createLivePoller(opts) {
   function sendPing() {
     if (pingDisabled || (opts.hidden && opts.hidden())) return Promise.resolve(null);
     return fetchImpl(opts.pingUrl, { cache: 'no-store' }).then(function (r) {
-      if (r.status === 404 || r.status === 405) { pingDisabled = true; return null; }
-      if (!r.ok) return null;
-      return r.json().catch(function () { return null; });
+      var type = (r.headers && r.headers.get && r.headers.get('content-type')) || '';
+      // http://quotas/ used to answer /api/ping with live.html and HTTP 200.
+      if (r.status === 404 || r.status === 405 || !r.ok || type.indexOf('application/json') < 0) {
+        pingDisabled = true;
+        return null;
+      }
+      return r.json().catch(function () { pingDisabled = true; return null; });
     }).then(function (p) {
       if (p && (p.refreshing || p.dirty)) fastNext = true;
       return p;

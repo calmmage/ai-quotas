@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from ai_quotas import config
-from ai_quotas.squares import load_squares_payload
+from ai_quotas.squares import load_squares_payload, load_squares_payloads
 from ai_quotas.squares_refresh import ProbeFn, SquaresRefreshState
 from ai_quotas.squares_term import render_web_frame
 
@@ -30,13 +30,40 @@ def squares_html_bytes() -> bytes:
     return template.replace("__VIEW_MODE_JS__", view_js.rstrip("\n")).encode("utf-8")
 
 
+def _write_json(path: Path, payload: dict) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _store_squares_view(dest: Path, name: str, payload: dict, refresh_state: SquaresRefreshState | None) -> None:
+    if refresh_state is not None:
+        refresh_state.apply_warnings(payload)
+    payload["can_refresh"] = False
+    payload["live_url"] = config.live_url()
+    _write_json(dest / name, payload)
+
+
+def read_squares_snapshot(out_dir: Path, *, include_all: bool = False) -> dict | None:
+    """Worker-written squares snapshot. None when the file is missing or broken.
+
+    The long-lived dashboard serves this instead of opening the sample database.
+    """
+    name = "data-all.json" if include_all else "data.json"
+    try:
+        payload = json.loads((out_dir / "squares" / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def write_squares_static(
     out_dir: Path,
     db_path: Path | None = None,
     *,
     refresh_state: SquaresRefreshState | None = None,
 ) -> Path:
-    """Write ``out_dir/squares/index.html`` and (if db exists) ``data.json`` atomically."""
+    """Write ``squares/index.html`` plus ``data.json`` and ``data-all.json`` when a db exists."""
     dest = out_dir / "squares"
     dest.mkdir(parents=True, exist_ok=True)
     html_path = dest / "index.html"
@@ -45,15 +72,9 @@ def write_squares_static(
     tmp_html.replace(html_path)
 
     if db_path is not None and db_path.exists():
-        payload = load_squares_payload(db_path, include_all=False)
-        if refresh_state is not None:
-            refresh_state.apply_warnings(payload)
-        payload["can_refresh"] = False
-        payload["live_url"] = config.live_url()
-        data_path = dest / "data.json"
-        tmp_data = data_path.with_suffix(".json.tmp")
-        tmp_data.write_text(json.dumps(payload), encoding="utf-8")
-        tmp_data.replace(data_path)
+        shown, full = load_squares_payloads(db_path)
+        _store_squares_view(dest, "data.json", shown, refresh_state)
+        _store_squares_view(dest, "data-all.json", full, refresh_state)
     return html_path
 
 

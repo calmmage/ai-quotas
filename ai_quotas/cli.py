@@ -2685,7 +2685,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--idle-interval",
         type=float,
         default=None,
-        help="max seconds between background refreshes when idle (default: 3600; env AI_QUOTAS_DASH_IDLE_INTERVAL)",
+        help="max seconds between background refreshes when idle (default: 1800; env AI_QUOTAS_DASH_IDLE_INTERVAL)",
     )
     p_dash.add_argument(
         "--viewer-ttl",

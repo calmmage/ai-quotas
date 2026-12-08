@@ -257,3 +257,7 @@ def test_mobile_default_view_and_static_bundle(tmp_path: Path, monkeypatch):
     data_json = json.loads((out / "squares" / "data.json").read_text(encoding="utf-8"))
     assert data_json["kind"] == "ai-quotas-squares"
     assert len(data_json["squares"]) == 3
+    assert "document.hidden" in html_text
+    all_json = json.loads((out / "squares" / "data-all.json").read_text(encoding="utf-8"))
+    assert all_json["kind"] == "ai-quotas-squares"
+    assert len(all_json["squares"]) >= len(data_json["squares"])

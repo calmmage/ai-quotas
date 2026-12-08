@@ -1354,6 +1354,7 @@ def generate_plots(
     samples: Path | None = None,
     out_dir: Path | None = None,
     engines: tuple[str, ...] = ("plotly", "uplot"),
+    write_index_page: bool = True,
 ) -> dict:
     """Prepare data and write dashboards. Returns paths dict.
 
@@ -1399,7 +1400,11 @@ def generate_plots(
         plot_plotly(out_root)
     if "uplot" in engines:
         plot_uplot(out_root)
-    index = write_index(resets, cutoff, out_root, strips, credits)
+    # engines=() still used to reach write_index and wipe 00_INDEX.html. A panels-only
+    # refresh (the morning report) must leave the dashboard index alone.
+    index = write_index(resets, cutoff, out_root, strips, credits) if write_index_page else None
+    if index is None and (out_root / "00_INDEX.html").is_file():
+        index = out_root / "00_INDEX.html"
     return {
         "out_dir": out_root,
         "index": index,

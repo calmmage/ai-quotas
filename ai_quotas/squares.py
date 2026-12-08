@@ -296,23 +296,7 @@ def build_squares(
     return squares
 
 
-def load_squares_payload(
-    path: Path,
-    *,
-    include_all: bool = False,
-    now: datetime | None = None,
-) -> dict[str, Any]:
-    """Load current squares snapshot from SQLite/JSONL for CLI or Web API."""
-    now = _aware(now or datetime.now(UTC))
-    samples = load_samples(path, latest_only=True)
-    credits = load_reset_credits(path)
-    all_squares = build_squares(samples, credits, now=now, include_all=True)
-    squares = (
-        all_squares
-        if include_all
-        else [sq for sq in all_squares if not sq.excluded and not sq.missing]
-    )
-    hidden_count = max(0, len(all_squares) - len(squares))
+def _squares_document(now: datetime, squares: list, all_count: int) -> dict[str, Any]:
     newest_age_m = min(
         (
             seg.age_minutes
@@ -326,6 +310,31 @@ def load_squares_payload(
         "kind": "ai-quotas-squares",
         "ts": now.astimezone().isoformat(timespec="seconds"),
         "newest_age_minutes": newest_age_m,
-        "hidden_count": hidden_count,
+        "hidden_count": max(0, all_count - len(squares)),
         "squares": [sq.to_dict() for sq in squares],
     }
+
+
+def load_squares_payloads(
+    path: Path,
+    *,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Shown squares and the include-all view, from one database read."""
+    moment = _aware(now or datetime.now(UTC))
+    samples = load_samples(path, latest_only=True)
+    credits = load_reset_credits(path)
+    every = build_squares(samples, credits, now=moment, include_all=True)
+    shown = [sq for sq in every if not sq.excluded and not sq.missing]
+    return _squares_document(moment, shown, len(every)), _squares_document(moment, every, len(every))
+
+
+def load_squares_payload(
+    path: Path,
+    *,
+    include_all: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Load current squares snapshot from SQLite/JSONL for CLI or Web API."""
+    shown, full = load_squares_payloads(path, now=now)
+    return full if include_all else shown

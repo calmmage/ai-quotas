@@ -34,7 +34,11 @@ from ai_quotas import subscriptions, api_tracking, config, google_billing
 HOST = (os.environ.get("AI_QUOTAS_DASH_HOST") or "").strip() or "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_INTERVAL = 15.0
-DEFAULT_IDLE_INTERVAL = 3600.0
+# 30 min, not 60. quota-freshness fails when rendered samples are older than
+# 120 min. A sample can already be ~30 min old when an idle regen publishes it,
+# so a 60 min floor leaves one failed regen over the limit. Failures retry sooner.
+DEFAULT_IDLE_INTERVAL = 1800.0
+IDLE_RETRY_S = 180.0
 DEFAULT_VIEWER_TTL = 120.0
 IDLE_CODE_CHECK_S = 300.0
 WORKER_TIMEOUT_S = 180.0
@@ -97,7 +101,7 @@ class DashHandler(SimpleHTTPRequestHandler):
         if route == "/api/ping":
             self._json(200, {
                 "ok": True,
-                "viewer_active": True,
+                "viewer_active": _is_viewer_active(self.server),
                 "refreshing": bool(getattr(self.server, "regen_in_progress", False)),
                 "dirty": _samples_dirty(self.server),
                 "generated_at": getattr(self.server, "last_generated_at", None),
@@ -115,13 +119,14 @@ class DashHandler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
             return
         if route == "/api/squares":
-            from ai_quotas.paths import database_path
-            from ai_quotas.squares import load_squares_payload
+            from ai_quotas.squares_web import read_squares_snapshot
 
             qs = parse_qs(urlsplit(self.path).query)
             include_all = qs.get("all", [""])[0] in ("1", "true", "yes")
-            db = getattr(self.server, "samples_path", None) or database_path()
-            payload = load_squares_payload(Path(db), include_all=include_all)
+            payload = read_squares_snapshot(Path(self.directory), include_all=include_all)
+            if payload is None:
+                self._json(503, {"error": "Squares snapshot is not ready"})
+                return
             self.server.squares_refresh.apply_warnings(payload)
             payload["can_refresh"] = True
             payload["refresh_token"] = self.server.settings_token
@@ -687,7 +692,10 @@ __STALE_JS__
     if (pingOff || document.hidden) return;
     try {
       fetch("api/ping", {cache: "no-store"})
-        .then(function (r) { if (r.status === 404 || r.status === 405) pingOff = true; })
+        .then(function (r) {
+          var type = (r.headers.get("content-type") || "");
+          if (r.status === 404 || r.status === 405 || type.indexOf("application/json") < 0) pingOff = true;
+        })
         .catch(function () {});
     } catch (e) {}
   }
@@ -1025,18 +1033,28 @@ class AfterRegenHook:
         self.cwd = cwd
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self.last_error = False
+        self.finished = threading.Event()
+        self.finished.set()
+
+    def needs_retry(self) -> bool:
+        """True after a finished hook failed. A running hook is not ready to retry."""
+        return self.finished.is_set() and self.last_error
 
     def fire(self) -> bool:
         """Start the command in a daemon thread. False = skipped (still running)."""
         if not self._lock.acquire(blocking=False):
             print("hook skip (previous run still going)", file=sys.stderr)
             return False
+        self.last_error = False
+        self.finished.clear()
         self._thread = threading.Thread(target=self._run, name="ai-quotas-hook", daemon=True)
         self._thread.start()
         return True
 
     def _run(self) -> None:
         t0 = time.monotonic()
+        failed = True
         try:
             print(f"hook start {self.cmd}")
             sys.stdout.flush()
@@ -1050,6 +1068,7 @@ class AfterRegenHook:
             )
             dt = time.monotonic() - t0
             if proc.returncode == 0:
+                failed = False
                 print(f"hook ok {dt:.1f}s")
                 sys.stdout.flush()
             else:
@@ -1059,6 +1078,8 @@ class AfterRegenHook:
         except Exception as e:  # noqa: BLE001 — a hook must never take the dash down
             print(f"hook error {e}", file=sys.stderr)
         finally:
+            self.last_error = failed
+            self.finished.set()
             self._lock.release()
 
     def join(self, timeout: float = 0.0) -> None:
@@ -1068,19 +1089,21 @@ class AfterRegenHook:
 
 
 def _patch_squares_warnings(out_dir: Path, refresh_state) -> None:
+    """Copy live recheck warnings onto both worker snapshots. Skip a missing file."""
     if refresh_state is None:
         return
-    data_path = out_dir / "squares" / "data.json"
-    if not data_path.is_file():
-        return
-    try:
-        payload = json.loads(data_path.read_text(encoding="utf-8"))
-        before = json.dumps(payload, sort_keys=True)
-        refresh_state.apply_warnings(payload)
-        if json.dumps(payload, sort_keys=True) != before:
-            _write_atomic(data_path, json.dumps(payload))
-    except (OSError, ValueError):
-        pass
+    for name in ("data.json", "data-all.json"):
+        data_path = out_dir / "squares" / name
+        if not data_path.is_file():
+            continue
+        try:
+            payload = json.loads(data_path.read_text(encoding="utf-8"))
+            before = json.dumps(payload, sort_keys=True)
+            refresh_state.apply_warnings(payload)
+            if json.dumps(payload, sort_keys=True) != before:
+                _write_atomic(data_path, json.dumps(payload))
+        except (OSError, ValueError):
+            continue
 
 
 def _stamp(
@@ -1137,13 +1160,41 @@ def _next_wait_s(
     last_hc: float,
     hc_every: float,
     last_code_check: float,
+    hook_at: float = float("inf"),
 ) -> float:
     if viewer_active or not has_samples:
         return interval
-    next_idle = max(0.0, (last_idle_check + idle_s) - now_m)
-    next_hc = max(0.0, (last_hc + hc_every) - now_m) if hc_every > 0 and last_hc > 0 else hc_every
-    next_code = max(0.0, (last_code_check + IDLE_CODE_CHECK_S) - now_m)
-    return max(0.2, min(next_idle, next_hc, next_code))
+    deadlines = [
+        max(0.0, (last_idle_check + idle_s) - now_m),
+        max(0.0, (last_code_check + IDLE_CODE_CHECK_S) - now_m),
+    ]
+    # hc_every <= 0 means heartbeats are off. Treating that as "due now" spins at 0.2s.
+    if hc_every > 0:
+        base = hc_every if last_hc <= 0 else max(0.0, (last_hc + hc_every) - now_m)
+        deadlines.append(base)
+    if hook_at < float("inf"):
+        deadlines.append(max(0.0, hook_at - now_m))
+    return max(0.2, min(deadlines))
+
+
+def _idle_checked_at(now_m: float, idle_s: float, *, failed: bool) -> float:
+    """Next ``last_idle_check``. A failed regen is due again after ``IDLE_RETRY_S``."""
+    if not failed:
+        return now_m
+    return now_m - idle_s + IDLE_RETRY_S
+
+
+def _arm_hook_retry(hook: AfterRegenHook | None, now_m: float, not_before: float) -> float:
+    """When to run a failed mirror hook again. ``inf`` means nothing is waiting."""
+    if hook is None or not hook.needs_retry():
+        return float("inf")
+    if not_before == float("inf"):
+        return now_m + IDLE_RETRY_S
+    if now_m < not_before:
+        return not_before
+    if hook.fire():
+        return float("inf")
+    return now_m + IDLE_RETRY_S
 
 
 def _maybe_reexec(httpd, code_mtime: float) -> bool:
@@ -1178,8 +1229,9 @@ def run_dash(
     """Generate, serve on 127.0.0.1, and regenerate on demand when viewers look.
 
     When no viewer is active, the loop sleeps at 0% CPU and refreshes at most
-    once per ``idle_interval`` (default 1 h, only if samples/settings changed)
-    so local ``panels.json`` consumers and cloud mirrors stay fresh. Each
+    once per ``idle_interval`` (default 30 min, only if samples/settings changed)
+    so local ``panels.json`` and the cloud mirror stay inside the 120 min
+    freshness check. A failed regen or mirror hook retries in 3 min. Each
     regeneration runs in a short-lived worker subprocess so plot RAM returns
     to the OS immediately.
     """
@@ -1286,9 +1338,11 @@ def run_dash(
         code_mtime = _code_mtime()
         last_code_check = time.monotonic()
         last_idle_check = last_code_check
+        hook_not_before = float("inf")
         _heartbeat()
         while True:
             now_m = time.monotonic()
+            hook_not_before = _arm_hook_retry(hook, now_m, hook_not_before)
             wait_s = _next_wait_s(
                 now_m=now_m,
                 viewer_active=_is_viewer_active(httpd, now_m),
@@ -1299,6 +1353,7 @@ def run_dash(
                 last_hc=last_hc,
                 hc_every=every,
                 last_code_check=last_code_check,
+                hook_at=hook_not_before,
             )
             woken = httpd.wake_event.wait(wait_s)
             httpd.wake_event.clear()
@@ -1315,10 +1370,10 @@ def run_dash(
             idle_due = (now_m - last_idle_check) >= idle_s
             if not (settings_changed or viewer_active or last is None or idle_due):
                 continue
-            if idle_due:
-                last_idle_check = now_m
             now = samples_mtime(samples)
             if now is None:
+                if idle_due:
+                    last_idle_check = _idle_checked_at(now_m, idle_s, failed=False)
                 continue
             # A database that appears after start (a new user's first
             # `make sample`) differs from "no database", so it regenerates:
@@ -1326,6 +1381,8 @@ def run_dash(
             try:
                 current_settings = subscriptions.load_config()
                 if now == last and current_settings == last_settings and not settings_changed:
+                    if idle_due:
+                        last_idle_check = _idle_checked_at(now_m, idle_s, failed=False)
                     continue
                 httpd.regen_in_progress = True
                 try:
@@ -1344,13 +1401,15 @@ def run_dash(
                 last = now
                 httpd.last_samples_fp = now
                 last_settings = current_settings
-                last_idle_check = time.monotonic()
+                last_idle_check = _idle_checked_at(time.monotonic(), idle_s, failed=False)
                 print(f"regen {time.strftime('%Y-%m-%dT%H:%M:%S')}")
                 sys.stdout.flush()
-                if hook is not None:
-                    hook.fire()
+                if hook is not None and not hook.fire() and hook_not_before == float("inf"):
+                    hook_not_before = time.monotonic() + IDLE_RETRY_S
             except Exception as e:
                 print(f"regen failed: {e}", file=sys.stderr)
+                if not _is_viewer_active(httpd):
+                    last_idle_check = _idle_checked_at(time.monotonic(), idle_s, failed=True)
     except KeyboardInterrupt:
         print()
         return 0

@@ -1362,11 +1362,12 @@ def test_live_refresh_ping_url_fast_poll_and_404_disable():
   let meta = {generated_at: "A", poll_interval_s: 30};
   let data = {shell_version: "v1", panels: []};
   let pingStatus = 200, pingBody = {ok: true, dirty: true, refreshing: false};
+  let pingType = "application/json";
   let pingCalls = 0, hidden = false, timers = [];
   const fetchImpl = async (url) => {
     if (url.endsWith("ping")) {
       pingCalls++;
-      return {ok: pingStatus === 200, status: pingStatus, json: async () => pingBody};
+      return {ok: pingStatus === 200, status: pingStatus, headers: {get: () => pingType}, json: async () => pingBody};
     }
     if (url.endsWith("meta.json")) return {ok: true, status: 200, json: async () => meta};
     if (url.endsWith("panels.json")) return {ok: true, status: 200, json: async () => data};
@@ -1398,6 +1399,18 @@ def test_live_refresh_ping_url_fast_poll_and_404_disable():
   const after404 = pingCalls;
   await timers.pop()[0]();
   out.pingsAfterDisable = pingCalls - after404;
+  pingStatus = 200;
+  pingType = "text/html; charset=utf-8";
+  const htmlPoller = createLivePoller({
+    fetchImpl, metaUrl: "../meta.json", dataUrl: "../panels.json", pingUrl: "../api/ping",
+    shellVersion: "v1", onData: () => {}, hidden: () => false,
+    setTimeoutImpl: (fn, ms) => { timers.push([fn, ms]); return timers.length; },
+    clearTimeoutImpl: () => {},
+  });
+  const beforeHtml = pingCalls;
+  await htmlPoller.start();
+  out.htmlDisabled = htmlPoller._state().pingDisabled;
+  out.pingsAfterHtml = pingCalls - beforeHtml;
   console.log(JSON.stringify(out));
 })().catch(e => { console.error(e); process.exit(1); });
 """
@@ -1409,6 +1422,8 @@ def test_live_refresh_ping_url_fast_poll_and_404_disable():
     assert out["pingsWhileHidden"] == 0
     assert out["disabledAfter404"] is True
     assert out["pingsAfterDisable"] == 0
+    assert out["htmlDisabled"] is True
+    assert out["pingsAfterHtml"] == 1
 
 
 def test_storage_fingerprint_read_only_sqlite(tmp_path):
@@ -1423,3 +1438,119 @@ def test_storage_fingerprint_read_only_sqlite(tmp_path):
     fp2 = fingerprint(db, kind="samples")
     assert fp2 == ("sqlite", 2, 2, 0, 0, 0, 0)
     assert fp1 != fp2
+
+
+def test_storage_fingerprint_encodes_hash_in_the_directory(tmp_path):
+    """A raw file: URI treats '#' as a fragment and reports an empty database."""
+    from ai_quotas.storage import append_samples, fingerprint
+
+    nested = tmp_path / "dir#1"
+    nested.mkdir()
+    db = nested / "q.sqlite3"
+    append_samples(db, [{
+        "ts": "2026-12-08T01:00:00Z", "provider": "claude", "window": "week",
+        "status": "ok", "used_percent": 10.0,
+    }])
+    fp = fingerprint(db, kind="samples")
+    assert fp is not None and fp[0] == "sqlite"
+    assert fp[1] >= 1
+
+
+def test_next_wait_ignores_a_disabled_health_interval():
+    from ai_quotas.plots.dash import IDLE_CODE_CHECK_S, _next_wait_s
+
+    wait = _next_wait_s(
+        now_m=100.0, viewer_active=False, has_samples=True, interval=30.0,
+        last_idle_check=100.0, idle_s=1800.0, last_hc=100.0, hc_every=0.0,
+        last_code_check=100.0,
+    )
+    assert wait == IDLE_CODE_CHECK_S
+
+
+def test_failed_idle_regen_retries_in_three_minutes():
+    from ai_quotas.plots.dash import IDLE_RETRY_S, _arm_hook_retry, _idle_checked_at
+
+    mark = _idle_checked_at(1000.0, 1800.0, failed=True)
+    assert mark + 1800.0 - 1000.0 == IDLE_RETRY_S == 180.0
+    assert _idle_checked_at(1000.0, 1800.0, failed=False) == 1000.0
+
+    class _Hook:
+        def __init__(self):
+            self.failed = True
+            self.fired = 0
+
+        def needs_retry(self):
+            return self.failed
+
+        def fire(self):
+            self.fired += 1
+            self.failed = False
+            return True
+
+    hook = _Hook()
+    armed = _arm_hook_retry(hook, 10.0, float("inf"))
+    assert armed == 190.0 and hook.fired == 0
+    assert _arm_hook_retry(hook, 20.0, armed) == armed
+    assert _arm_hook_retry(hook, armed, armed) == float("inf")
+    assert hook.fired == 1
+
+
+def test_failed_mirror_hook_is_retryable():
+    from ai_quotas.plots.dash import AfterRegenHook
+
+    bad = AfterRegenHook("false")
+    assert bad.fire() is True
+    bad.join(timeout=5)
+    assert bad.needs_retry() is True
+    good = AfterRegenHook("true")
+    assert good.fire() is True
+    good.join(timeout=5)
+    assert good.needs_retry() is False
+
+
+def test_ping_and_squares_do_not_load_the_database(tmp_path, monkeypatch):
+    """Health ping reports the real viewer, and /api/squares serves the snapshot."""
+    import json
+
+    import ai_quotas.squares as squares_mod
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("parent loaded the sample database")
+
+    monkeypatch.setattr(squares_mod, "load_squares_payload", boom)
+    monkeypatch.setattr(squares_mod, "load_squares_payloads", boom)
+    out = tmp_path / "plots"
+    squares = out / "squares"
+    squares.mkdir(parents=True)
+    (squares / "data.json").write_text(json.dumps({
+        "kind": "ai-quotas-squares", "squares": [{"account": "a"}], "hidden_count": 1,
+    }), encoding="utf-8")
+    (squares / "data-all.json").write_text(json.dumps({
+        "kind": "ai-quotas-squares", "squares": [{"account": "a"}, {"account": "b"}],
+    }), encoding="utf-8")
+    httpd = make_server(out, 0)
+    thread = threading.Thread(target=httpd.serve_forever, name="dash-squares", daemon=True)
+    thread.start()
+    try:
+        base = "http://%s:%d" % httpd.server_address
+        status, _, body = _get(f"{base}/api/ping", **{"User-Agent": "Calm-Health/1"})
+        assert status == 200
+        assert json.loads(body)["viewer_active"] is False
+        status, _, body = _get(f"{base}/api/squares")
+        assert status == 200
+        payload = json.loads(body)
+        assert payload["squares"] == [{"account": "a"}]
+        assert payload["can_refresh"] is True and payload["refresh_token"]
+        saved = json.loads((squares / "data.json").read_text(encoding="utf-8"))
+        assert "can_refresh" not in saved
+        status, _, body = _get(f"{base}/api/squares?all=1")
+        assert status == 200 and len(json.loads(body)["squares"]) == 2
+        (squares / "data.json").unlink()
+        status, _, _body = _get(f"{base}/api/squares")
+        assert status == 503
+        status, _, body = _get(f"{base}/api/ping")
+        assert json.loads(body)["viewer_active"] is True
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=3)

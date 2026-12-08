@@ -905,7 +905,7 @@ def fingerprint(path: str | Path, *, kind: str = "samples") -> tuple[Any, ...] |
         return ("file", int(stat.st_mtime_ns), int(stat.st_size))
     # Read-only fast path: avoids WAL/schema PRAGMAs and write locks on polls.
     try:
-        conn = sqlite3.connect(f"file:{p.resolve()}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
         try:
             return _fingerprint_query(conn, kind)
         finally:

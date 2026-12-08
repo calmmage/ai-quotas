@@ -538,7 +538,13 @@ __VIEW_MODE_JS__
         recheckNow();
       }
     });
-    setInterval(() => { if (!refreshing) load(); }, 15000);
+    // A background phone or /squares/ tab must not poll. That kept the dash awake.
+    function pollVisible() {
+      if (document.hidden || refreshing) return;
+      load();
+    }
+    setInterval(pollVisible, 15000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) pollVisible(); });
   </script>
 </body>
 </html>

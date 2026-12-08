@@ -16,6 +16,7 @@ before MORNING_LAST_HOUR. One album: plots, caption on the first photo.
 from __future__ import annotations
 
 import html
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -178,6 +179,16 @@ def format_caption(*, today: datetime, left: str, alerts: list[dict[str, Any]], 
     return out + fold(kept)
 
 
+def _is_live_samples(path: str | Path | None) -> bool:
+    """True when this report reads the dashboard database, not a fixture copy."""
+    if path is None:
+        return True
+    try:
+        return Path(path).expanduser().resolve() == samples_path().resolve()
+    except OSError:
+        return False
+
+
 def _refresh_panels_if_stale(
     *,
     path: str | Path | None,
@@ -185,19 +196,21 @@ def _refresh_panels_if_stale(
     moment: datetime,
 ) -> dict[str, Any] | None:
     doc = load_panels(panels_file, now=moment)
-    if doc is not None or panels_file is not None or path is not None:
+    # An explicit panels file, or any database that is not the live store, must not
+    # rewrite the dashboard. Production callers pass the live database path.
+    if doc is not None or panels_file is not None or not _is_live_samples(path):
         return doc
-    # Live morning run after overnight sleep: refresh panels.json once on demand
-    # if the idle dashboard has not written a fresh copy in the last 6 hours.
-    src = samples_path()
+    src = Path(path).expanduser() if path is not None else samples_path()
     if not src.is_file():
         return None
     try:
         from ai_quotas.paths import plots_dir
         from ai_quotas.plots.generate import generate_plots
 
-        generate_plots(samples=src, out_dir=plots_dir(), engines=())
-    except Exception:
+        # Panels only. engines=() plus write_index used to blank 00_INDEX.html.
+        generate_plots(samples=src, out_dir=plots_dir(), engines=(), write_index_page=False)
+    except Exception as exc:
+        print(f"morning panels refresh failed: {exc}", file=sys.stderr)
         return None
     return load_panels(None, now=moment)
 
