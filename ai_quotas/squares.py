@@ -319,11 +319,12 @@ def load_squares_payloads(
     path: Path,
     *,
     now: datetime | None = None,
+    credit_rows: list[dict] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Shown squares and the include-all view, from one database read."""
     moment = _aware(now or datetime.now(UTC))
     samples = load_samples(path, latest_only=True)
-    credits = load_reset_credits(path)
+    credits = load_reset_credits(path) if credit_rows is None else credit_rows
     every = build_squares(samples, credits, now=moment, include_all=True)
     shown = [sq for sq in every if not sq.excluded and not sq.missing]
     return _squares_document(moment, shown, len(every)), _squares_document(moment, every, len(every))

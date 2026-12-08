@@ -158,6 +158,12 @@ def _weekly_api_totals(spend_idx: Any, tz: Any, start_monday: date, weeks: int, 
 
     by_week = {start_monday + timedelta(days=7 * i): 0.0 for i in range(weeks)}
     cut_7d, cut_30d = (now_dt - timedelta(days=7)).timestamp(), (now_dt - timedelta(days=30)).timestamp()
+    if hasattr(spend_idx, "weekly_scope"):
+        scope = spend_idx.weekly_scope()
+        for day in by_week:
+            start = datetime.combine(day, datetime.min.time(), tzinfo=tz)
+            by_week[day] = scope.weekly(start.timestamp(), (start + timedelta(days=7)).timestamp())
+        return by_week, round(scope.weekly(cut_7d, float("inf")), 2), round(scope.weekly(cut_30d, float("inf")), 2)
     api_7d = api_30d = 0.0
     for prov, entries in spend_idx._by.items():
         for e in entries:
@@ -201,7 +207,7 @@ def _account_weekly_rates(
         "t0": t0, "t1": t1, "delta_pct": d, **prep._sum_spend_window(entries, t0, t1, providers[0]),
         "dominant_model": prep._dominant_spend_model(entries, t0, t1)[0],
     } for t0, t1, d in segs]
-    kept, _ = filter_calibration_segments(raw_segs, is_shared=is_shared, first_spend_ts=min(e[0] for e in entries))
+    kept, _ = filter_calibration_segments(raw_segs, is_shared=is_shared, first_spend_ts=entries.first_epoch if hasattr(entries, "first_epoch") else min(e[0] for e in entries))
     buckets: dict[date, dict[str, Any]] = {}
     for seg in kept:
         wk = datetime.fromtimestamp(seg["t1"], tz).date()

@@ -23,7 +23,6 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     from ai_quotas.plots.generate import generate_plots
-    from ai_quotas.squares_web import write_squares_static
 
     engines = tuple(e for e in (args.engines or "").split(",") if e)
     samples_path = Path(args.samples)
@@ -33,11 +32,11 @@ def main(argv: list[str] | None = None) -> int:
             samples=samples_path,
             out_dir=out_dir,
             engines=engines,
+            write_squares=True,
         )
     except FileNotFoundError as exc:
         print(f"{MISSING_PREFIX}{exc}", file=sys.stderr, flush=True)
         return 3
-    write_squares_static(out_dir, samples_path)
     payload = {
         "index": str(result.get("index", "")),
         "sampled_at": result.get("sampled_at"),

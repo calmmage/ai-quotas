@@ -17,6 +17,7 @@ import sys
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pandas as pd
 
@@ -75,6 +76,9 @@ from ai_quotas.plots.prep import (
     WINDOW_HOURS,
     default_plots_dir,
 )
+
+if TYPE_CHECKING:
+    from .spend_blocks import ColumnSpend
 
 RESULTS: list[tuple[str, Path, str]] = []
 
@@ -520,30 +524,30 @@ def _burn_density_ticks(g, target_ticks: int = 140):
     return ticks
 
 
-def _load_spend_rows(samples: Path | None) -> SpendIndex:
+def _load_spend_rows(samples: Path | None) -> SpendIndex | ColumnSpend:
     """Spend totals for the plots. Empty when there is no harvest.
 
-    A database is read by column (no payload parse, and the file is not
-    created when it is missing). JSONL fixtures still load full rows.
+    Modern stores reuse normalized spend blocks. Legacy tables retain their
+    column/payload fallback, and explicit JSONL samples use their sibling ledger.
     """
+    from ai_quotas.paths import spend_path
     from ai_quotas.spend import load_spend
-    from ai_quotas.storage import is_database, load_spend_columns, load_spend_enriched
+    from ai_quotas.storage import is_database, load_spend_columns
 
+    from .spend_blocks import from_database
+
+    path = Path(samples) if samples is not None else spend_path()
     try:
-        if samples is not None:
-            p = Path(samples)
-            if is_database(p):
-                columns = load_spend_enriched(p)
-                if columns is None:
-                    columns = load_spend_columns(p)
-                if columns is not None:
-                    return SpendIndex(columns)
-                return SpendIndex(load_spend(p) if p.is_file() else [])
-            sibling = p.with_name("spend.jsonl")
-            if sibling.is_file():
-                return SpendIndex(load_spend(sibling))
-            return SpendIndex([])
-        return SpendIndex(load_spend())
+        if is_database(path):
+            indexed = from_database(path)
+            if indexed is not None:
+                return indexed
+            columns = load_spend_columns(path)
+            if columns is not None:
+                return SpendIndex(columns)
+        elif samples is not None:
+            path = path.with_name("spend.jsonl")
+        return SpendIndex(load_spend(path) if path.is_file() else [])
     except OSError:
         return SpendIndex([])
 
@@ -974,6 +978,7 @@ def _vendor_panel_payload(
         credit_rows = (df.attrs.get("credit_rows_by_vendor") or {}).get(vendor, [])
     else:
         credit_rows = df.attrs.get("credit_rows", [])
+    credit_rows = [r for r in credit_rows if r.get("provider") == provider]
     probe = latest_probe(credit_rows).get(provider, {})
     credit_block = summarize(credit_rows).get(provider, {})
     window = ACCOUNT_SERIES_BASE.get(primary, primary).split(" ")[-1].lower()
@@ -1355,6 +1360,7 @@ def generate_plots(
     out_dir: Path | None = None,
     engines: tuple[str, ...] = ("plotly", "uplot"),
     write_index_page: bool = True,
+    write_squares: bool = False,
 ) -> dict:
     """Prepare data and write dashboards. Returns paths dict.
 
@@ -1369,7 +1375,8 @@ def generate_plots(
     df, resets, cutoff = prepare(samples, out_dir=out_root)
     spend_rows = _load_spend_rows(samples)
     resets = annotate_reset_tokens(resets, df, spend_rows)
-    credit_rows, credits = _split_credits(df, resets, load_reset_credits(samples_path(samples)))
+    all_credits = load_reset_credits(samples_path(samples))
+    credit_rows, credits = _split_credits(df, resets, all_credits)
     df.attrs["credit_rows"] = credit_rows
     boosts = _load_boost_states(samples)
     views = {}
@@ -1405,6 +1412,9 @@ def generate_plots(
     index = write_index(resets, cutoff, out_root, strips, credits) if write_index_page else None
     if index is None and (out_root / "00_INDEX.html").is_file():
         index = out_root / "00_INDEX.html"
+    if write_squares:
+        from ai_quotas.squares_web import write_squares_static
+        write_squares_static(out_root, samples_path(samples), credit_rows=all_credits)
     return {
         "out_dir": out_root,
         "index": index,

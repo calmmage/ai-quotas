@@ -254,20 +254,48 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _payloads(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
+    # One JSON decoder memo per batch shares repeated field names. Never hold a
+    # second, database-sized list of raw strings alongside the decoded history.
+    out = []
+    while batch := cursor.fetchmany(512):
+        try:
+            rows = json.loads("[" + ",".join(row[0] for row in batch) + "]")
+            if len(rows) == len(batch):
+                out.extend(row for row in rows if isinstance(row, dict))
+                continue
+        except json.JSONDecodeError:
+            pass
+        for (raw,) in batch:
+            try:
+                row = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict):
+                out.append(row)
+    return out
+
+
 def _load_table(path: Path, table: str) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     with _database(path) as conn:
-        rows = conn.execute(f"SELECT payload_json FROM {table} ORDER BY id").fetchall()
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        try:
-            payload = json.loads(row[0])
-        except json.JSONDecodeError:
-            continue
-        if isinstance(payload, dict):
-            out.append(payload)
-    return out
+        return _payloads(conn.execute(f"SELECT payload_json FROM {table} ORDER BY id"))
+
+
+def sample_provider_histories(path: Path):
+    """Read one provider at a time from one snapshot. agy determines Orca visibility."""
+    with _database(path) as conn:
+        conn.execute("BEGIN")
+        providers = conn.execute("SELECT DISTINCT provider FROM quota_samples "
+                                 "ORDER BY provider IS 'agy' DESC, provider").fetchall()
+        if any(provider is None for (provider,) in providers):
+            # An import without projected provider names still has its JSON.
+            yield _payloads(conn.execute("SELECT payload_json FROM quota_samples ORDER BY id"))
+            return
+        for (provider,) in providers:
+            yield _payloads(conn.execute("SELECT payload_json FROM quota_samples "
+                                         "WHERE provider IS ? ORDER BY id", (provider,)))
 
 
 def load_samples(
@@ -352,6 +380,21 @@ def load_spend_columns(path: str | Path) -> list[dict[str, Any]] | None:
     ]
 
 
+SPEND_PROJECTION = """
+SELECT ts, provider, account,
+       COALESCE(model, json_extract(payload_json, '$.model')) AS model,
+       total_tokens,
+       uncached_input_tokens,
+       cache_write_tokens,
+       COALESCE(cached_tokens, json_extract(payload_json, '$.cached_tokens')) AS cached_tokens,
+       COALESCE(output_tokens, json_extract(payload_json, '$.output_tokens')) AS output_tokens,
+       cost_usd, api_equiv_usd, flagship_equiv_tokens,
+       CASE WHEN uncached_input_tokens IS NULL
+            THEN json_extract(payload_json, '$.input_tokens') END AS input_tokens
+FROM spend_turns
+"""
+
+
 def load_spend_enriched(path: str | Path) -> list[dict[str, Any]] | None:
     """Fast per-turn spend columns including account and API-$ / flagship values."""
     p = Path(path).expanduser()
@@ -364,21 +407,7 @@ def load_spend_enriched(path: str | Path) -> list[dict[str, Any]] | None:
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
         try:
-            found = conn.execute(
-                """
-                SELECT ts, provider, account,
-                       COALESCE(model, json_extract(payload_json, '$.model')),
-                       total_tokens,
-                       uncached_input_tokens,
-                       cache_write_tokens,
-                       COALESCE(cached_tokens, json_extract(payload_json, '$.cached_tokens')),
-                       COALESCE(output_tokens, json_extract(payload_json, '$.output_tokens')),
-                       cost_usd, api_equiv_usd, flagship_equiv_tokens,
-                       CASE WHEN uncached_input_tokens IS NULL
-                            THEN json_extract(payload_json, '$.input_tokens') END
-                FROM spend_turns
-                """
-            ).fetchall()
+            found = conn.execute(SPEND_PROJECTION).fetchall()
         except sqlite3.OperationalError:
             return None
     finally:
@@ -440,31 +469,25 @@ def load_reset_credits(path: str | Path) -> list[dict[str, Any]]:
         return rows
     since = min(str(r.get("ts") or "") for r in assumed)
     providers = sorted({str(r.get("provider")) for r in assumed})
-    return retire_redeemed(rows, _quota_rows_since(p, providers, since))
+    windows = sorted({str(r.get("scope") or "week") for r in assumed})
+    return retire_redeemed(rows, _quota_rows_since(p, providers, since, windows))
 
 
-def _quota_rows_since(p: Path, providers: list[str], since: str) -> list[dict[str, Any]]:
+def _quota_rows_since(p: Path, providers: list[str], since: str, windows: list[str]) -> list[dict[str, Any]]:
     """Quota rows of ``providers`` from ``since`` (ISO text) on — for refill evidence."""
     if not is_database(p):
         return [r for r in _load_jsonl(p) if r.get("provider") in providers]
     if not p.is_file():
         return []
     marks = ",".join("?" for _ in providers)
+    scopes = ",".join("?" for _ in windows)
     with _database(p) as conn:
-        found = conn.execute(
+        return _payloads(conn.execute(
             f"SELECT payload_json FROM quota_samples WHERE provider IN ({marks}) "
+            f"AND quota_window IN ({scopes}) AND status='ok' AND used_percent IS NOT NULL "
             "AND substr(ts, 1, 10) >= substr(?, 1, 10) ORDER BY id",
-            (*providers, since),
-        ).fetchall()
-    out: list[dict[str, Any]] = []
-    for (raw,) in found:
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(payload, dict):
-            out.append(payload)
-    return out
+            (*providers, *windows, since),
+        ))
 
 
 _RESET_INSERT = """

@@ -123,8 +123,15 @@ def load_samples(
     ``since`` reads and filters recent observations for a lightweight trend.
     """
     p = resolve_samples_path(path)
+    stored = load_stored_samples(p, latest_only=latest_only, since=since)
+    rows = normalize_sample_history(stored, since=since)
+    return rows if all_accounts else split_accounts(rows)[0]
+
+
+def normalize_sample_history(stored, *, since: datetime | None = None) -> list[dict[str, Any]]:
+    """Normalize one history or one complete provider's part of it."""
     rows = []
-    for row in load_stored_samples(p, latest_only=latest_only, since=since):
+    for row in stored:
         if is_retired(row):
             continue
         # Cached provider evidence keeps its collection receipt in storage,
@@ -137,10 +144,7 @@ def load_samples(
             if observed is None or _epoch(observed) < _epoch(since):
                 continue
         rows.append(row)
-    rows = merge_sources(rows)
-    if all_accounts:
-        return rows
-    return split_accounts(rows)[0]
+    return merge_sources(rows)
 
 
 def merge_sources(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

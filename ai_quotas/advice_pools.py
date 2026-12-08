@@ -190,11 +190,12 @@ def banked(credit_rows: list[dict[str, Any]], now: datetime) -> dict[tuple[str, 
     by_login: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
     for row in credit_rows:
         prov, acc = str(row.get("provider")), account_of(row)
-        if not is_cancelled(prov, acc):
-            by_login.setdefault((prov, acc), []).append(row)
+        by_login.setdefault((prov, acc), []).append(row)
 
     out: dict[tuple[str, str | None, str], list[datetime | None]] = {}
     for (provider, account), rows in by_login.items():
+        if is_cancelled(provider, account):
+            continue
         if provider == "claude" and account and _append_claude_web_resets(account, rows, now, out):
             continue
         block = summarize(rows, now=now).get(provider) or {}

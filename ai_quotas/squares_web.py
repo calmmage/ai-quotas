@@ -62,6 +62,7 @@ def write_squares_static(
     db_path: Path | None = None,
     *,
     refresh_state: SquaresRefreshState | None = None,
+    credit_rows: list[dict] | None = None,
 ) -> Path:
     """Write ``squares/index.html`` plus ``data.json`` and ``data-all.json`` when a db exists."""
     dest = out_dir / "squares"
@@ -72,7 +73,7 @@ def write_squares_static(
     tmp_html.replace(html_path)
 
     if db_path is not None and db_path.exists():
-        shown, full = load_squares_payloads(db_path)
+        shown, full = load_squares_payloads(db_path, credit_rows=credit_rows)
         _store_squares_view(dest, "data.json", shown, refresh_state)
         _store_squares_view(dest, "data-all.json", full, refresh_state)
     return html_path

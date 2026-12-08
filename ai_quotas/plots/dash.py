@@ -97,7 +97,10 @@ class DashHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 — stdlib name
         route = self.path.split("?", 1)[0]
-        _mark_viewer(self.server, self.headers.get("User-Agent", ""))
+        # Metadata probes and unattended billing capture also GET this server.
+        # Only page navigation and the two visible-page polls indicate a viewer.
+        if route.endswith(("/", ".html")) or route in {"/squares", "/api/ping", "/api/squares"}:
+            _mark_viewer(self.server, self.headers.get("User-Agent", ""))
         if route == "/api/ping":
             self._json(200, {
                 "ok": True,
@@ -529,7 +532,11 @@ class DashHandler(SimpleHTTPRequestHandler):
                     captured = self.headers.get("X-Quota-Observation-Source") == "provider-billing"
                     api_tracking.record(data, known_accounts=known, source="provider-billing" if captured else "user")
                     tracking = api_tracking.snapshot(panels)
-                self.server.settings_changed.set()
+                # Publish on the next eligible pass; a write during generation
+                # stays pending for the following pass.
+                self.server.tracking_changed.set()
+                if _is_viewer_active(self.server):
+                    self.server.wake_event.set()
                 self._json(200, {"saved": True, "tracking": tracking})
             except (ValueError, TypeError, KeyError) as e:
                 self._json(400, {"error": str(e)})
@@ -978,6 +985,7 @@ def make_server(directory: Path, port: int) -> ThreadingHTTPServer:
     server.settings_lock = threading.Lock()
     server.wake_event = threading.Event()
     server.settings_changed = _WakeEvent(server.wake_event)
+    server.tracking_changed = threading.Event()
     server.viewer_lock = threading.Lock()
     server.viewer_ttl_s = DEFAULT_VIEWER_TTL
     server.last_viewer_at = float("-inf")
@@ -1379,8 +1387,11 @@ def run_dash(
             # `make sample`) differs from "no database", so it regenerates:
             # the empty page must not stay up until the next restart.
             try:
+                tracking_changed = httpd.tracking_changed.is_set()
+                if tracking_changed:
+                    httpd.tracking_changed.clear()
                 current_settings = subscriptions.load_config()
-                if now == last and current_settings == last_settings and not settings_changed:
+                if now == last and current_settings == last_settings and not settings_changed and not tracking_changed:
                     if idle_due:
                         last_idle_check = _idle_checked_at(now_m, idle_s, failed=False)
                     continue
@@ -1407,6 +1418,8 @@ def run_dash(
                 if hook is not None and not hook.fire() and hook_not_before == float("inf"):
                     hook_not_before = time.monotonic() + IDLE_RETRY_S
             except Exception as e:
+                if tracking_changed:
+                    httpd.tracking_changed.set()
                 print(f"regen failed: {e}", file=sys.stderr)
                 if not _is_viewer_active(httpd):
                     last_idle_check = _idle_checked_at(time.monotonic(), idle_s, failed=True)

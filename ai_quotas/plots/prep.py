@@ -26,7 +26,7 @@ import pandas as pd
 from ai_quotas.accounts import (
     account_key, account_of, latest_source, primary_accounts, relogin_command, split_accounts,
 )
-from ai_quotas.core import load_samples, orca_antigravity_hidden, without_orca_antigravity
+from ai_quotas.core import load_samples, orca_antigravity_hidden
 from ai_quotas.paths import data_dir, database_path, samples_path
 from ai_quotas.reset_credits import credit_states, parse_ts as parse_credit_ts, summarize as summarize_credits
 from ai_quotas.spend_profiles import is_agy_excluded_model
@@ -1036,22 +1036,54 @@ def load_long(samples: Path | None = None) -> tuple:
     ``samples`` overrides path resolution (CLI ``--samples`` / library callers).
     """
     path = samples_path(samples)
-    rows: list[dict] = []
-    # A path that is not there yet is an empty history. Do not create the file:
-    # the dashboard still renders, with the empty-state line.
-    raw = load_samples(path, all_accounts=True) if path.is_file() else []
     from ai_quotas.service_dashboard import summarize_usage
-    service_usage = summarize_usage(raw)
+    rows, service_usage = [], {}
+    attrs = account_attrs([])
+    agy, hide_orca = SharedList(), False
+    for raw in _sample_histories(path):
+        service_usage.update(summarize_usage(raw))
+        hide_orca = hide_orca or orca_antigravity_hidden(raw)
+        if hide_orca:
+            raw = [r for r in raw if r.get("provider") != "antigravity"]
+        group = account_attrs(raw)
+        for key, values in group.items():
+            if key == "extra_vendors":
+                attrs[key].extend(values)
+            else:
+                attrs[key].update(values)
+        rows.extend(_chart_points(raw, group["primaries"]))
+        agy.extend(r for r in raw if r.get("provider") == "agy")
+        del raw
+    attrs["extra_vendors"].sort()
     if path == database_path():
         from ai_quotas.service_activity import muse_session_days
         local_sessions = muse_session_days()
         if local_sessions:
             service_usage.setdefault("muse", {"metrics": {}})["activity"] = local_sessions
-    hide_orca = orca_antigravity_hidden(raw)
-    if hide_orca:
-        raw = without_orca_antigravity(raw)
-    attrs = account_attrs(raw)
-    primaries = attrs["primaries"]
+    df, cutoff = _long_frame(rows)
+    df.attrs.update(attrs)
+    df.attrs["service_usage"] = Shared(service_usage)
+    # Keep model caps and missing Gemini windows separate from priced history.
+    # These observations must never create another paid allocation or refill.
+    df.attrs["agy_observations"] = agy
+    df.attrs["hide_orca_antigravity"] = hide_orca
+    return df, cutoff
+
+
+def _sample_histories(path):
+    from ai_quotas.core import normalize_sample_history
+    from ai_quotas.storage import is_database, sample_provider_histories
+
+    if path.is_file():
+        if is_database(path):
+            for raw in sample_provider_histories(path):
+                yield normalize_sample_history(raw)
+                del raw
+        else:
+            yield load_samples(path, all_accounts=True)
+
+
+def _chart_points(raw, primaries):
     for o in raw:
         if o.get("individual_cap"):
             # Log failures are events, not measured remaining percentages.
@@ -1073,25 +1105,8 @@ def load_long(samples: Path | None = None) -> tuple:
         if other:
             label = register_account_series(label, other)
         used = float(o["used_percent"])
-        rows.append(
-            {
-                "ts": parse_ts(o["ts"]),
-                "series": label,
-                "vendor": VENDOR_OF[label],
-                "used_percent": used,
-                "remaining_percent": 100.0 - used,
-                "plan": o.get("plan"),
-                "resets_at": o.get("resets_at"),
-            }
-        )
-    df, cutoff = _long_frame(rows)
-    df.attrs.update(attrs)
-    df.attrs["service_usage"] = service_usage
-    # Keep model caps and missing Gemini windows separate from priced history.
-    # These observations must never create another paid allocation or refill.
-    df.attrs["agy_observations"] = SharedList([r for r in raw if r.get("provider") == "agy"])
-    df.attrs["hide_orca_antigravity"] = hide_orca
-    return df, cutoff
+        yield (parse_ts(o["ts"]), label, VENDOR_OF[label], used, 100.0 - used,
+               o.get("plan"), o.get("resets_at"))
 
 
 class Shared(dict):
@@ -1207,7 +1222,7 @@ def account_attrs(raw: list[dict]) -> dict:
             "account_notes": Shared(notes), "setups": Shared(setups)}
 
 
-def _long_frame(rows: list[dict]) -> tuple:
+def _long_frame(rows: list[tuple]) -> tuple:
     tz = local_tz()
     if not rows:
         cutoff = MIN_TS_LOCAL_DEFAULT.replace(tzinfo=tz)
@@ -1226,8 +1241,11 @@ def _long_frame(rows: list[dict]) -> tuple:
         )
         return df, cutoff
 
-    df = pd.DataFrame(rows).sort_values(["series", "ts"]).reset_index(drop=True)
-    df["ts_local"] = df["ts"].map(lambda t: t.astimezone(tz))
+    columns = ["ts", "series", "vendor", "used_percent", "remaining_percent", "plan", "resets_at"]
+    df = pd.DataFrame.from_records(rows, columns=columns)
+    rows.clear()
+    df = df.sort_values(["series", "ts"]).reset_index(drop=True)
+    df["ts_local"] = pd.to_datetime(df["ts"], utc=True).dt.tz_convert(tz)
 
     # Drop pre-gap island: keep only samples on/after continuous era.
     # Prefer auto: after the largest inter-batch gap; floor at MIN if no big gap.
@@ -1257,32 +1275,20 @@ def _long_frame(rows: list[dict]) -> tuple:
 
     # Large collection holes: hold last remaining; jump to 100% at a known
     # reset. Unexplained remaining jumps still get a NaN break.
-    broken: list[dict] = []
+    pieces = []
     for series, g in df.groupby("series", sort=False):
-        g = g.sort_values("ts")
-        prev = None
-        for row in g.itertuples(index=False):
-            if prev is not None:
-                broken.extend(collection_gap_fill(prev, row, series))
-            broken.append(
-                {
-                    "ts": row.ts,
-                    "series": series,
-                    "vendor": row.vendor,
-                    "used_percent": row.used_percent,
-                    "remaining_percent": row.remaining_percent,
-                    "plan": row.plan,
-                    "resets_at": row.resets_at,
-                    "gap_fill": False,
-                }
-            )
-            prev = row
-    df = pd.DataFrame(broken)
-    if "gap_fill" not in df.columns:
-        df["gap_fill"] = False
-    else:
-        df["gap_fill"] = df["gap_fill"].fillna(False).astype(bool)
-    df["ts_local"] = df["ts"].map(lambda t: t.astimezone(tz))
+        g = g.sort_values("ts").assign(gap_fill=False)
+        gaps = (g["ts_local"].diff() > LINE_BREAK_GAP).to_numpy().nonzero()[0]
+        start = 0
+        for end in gaps:
+            pieces.append(g.iloc[start:end])
+            fill = collection_gap_fill(g.iloc[end - 1], g.iloc[end], series)
+            if fill:
+                pieces.append(pd.DataFrame(fill))
+            start = end
+        pieces.append(g.iloc[start:])
+    df = pd.concat(pieces, ignore_index=True)
+    df["ts_local"] = pd.to_datetime(df["ts"], utc=True).dt.tz_convert(tz)
     return df, cutoff
 
 
@@ -1541,7 +1547,9 @@ def load_credit_events(
 def plan_at(df: pd.DataFrame | None, vendor: str, at: datetime) -> str | None:
     if df is None or "plan" not in df:
         return None
-    rows = df[(df["vendor"] == vendor) & (df["ts"] <= at)].dropna(subset=["used_percent"]).sort_values("ts")
+    rows = df[df["vendor"] == vendor]
+    times = rows["ts_local"] if "ts_local" in rows else rows["ts"]
+    rows = rows[times <= at].dropna(subset=["used_percent"]).sort_values("ts")
     if rows.empty:
         return None
     plan = rows.iloc[-1]["plan"]
@@ -1990,7 +1998,9 @@ class SpendIndex:
 
 
 def _as_spend_index(spend_rows: list[dict] | SpendIndex) -> SpendIndex:
-    if isinstance(spend_rows, SpendIndex):
+    from .spend_blocks import ColumnSpend
+
+    if isinstance(spend_rows, (SpendIndex, ColumnSpend)):
         return spend_rows
     return SpendIndex(list(spend_rows))
 
@@ -2027,15 +2037,21 @@ def daily_spend_for_vendor(
     if _spend_providers_for(vendor):
         index = _as_spend_index(spend_rows)
         acct, is_primary = _vendor_account_scope(vendor, primaries)
-        for entry in index.for_vendor(vendor, account=acct, is_primary=is_primary):
-            day = datetime.fromtimestamp(entry[0], tz).date()
-            if day not in buckets:
-                continue
-            if entry[2] is not None:
-                buckets[day]["tokens"] += entry[2]
-            if entry[7] is not None:
-                buckets[day]["cost_usd"] += entry[7]
-                buckets[day]["cost_n"] += 1
+        entries = index.for_vendor(vendor, account=acct, is_primary=is_primary)
+        if hasattr(entries, "daily"):
+            for day in buckets:
+                midnight = datetime.combine(day, datetime.min.time(), tzinfo=tz)
+                buckets[day] = entries.daily(midnight.timestamp(), (midnight + timedelta(days=1)).timestamp())
+        else:
+            for entry in entries:
+                day = datetime.fromtimestamp(entry[0], tz).date()
+                if day not in buckets:
+                    continue
+                if entry[2] is not None:
+                    buckets[day]["tokens"] += entry[2]
+                if entry[7] is not None:
+                    buckets[day]["cost_usd"] += entry[7]
+                    buckets[day]["cost_n"] += 1
     out: list[dict] = []
     for day in sorted(buckets):
         b = buckets[day]
@@ -2082,6 +2098,8 @@ def _burn_segments(g: pd.DataFrame, resets: list[ResetEvent], vendor: str, serie
 def _sum_spend_window(entries: list[_SpendEntry], t0: float, t1: float, provider: str) -> dict[str, float]:
     from ai_quotas.token_pricing import score_turn
 
+    if hasattr(entries, "window"):
+        return entries.window(t0, t1)[0]
     raw_tok = uncached = cw = cached = out_tok = flagship = 0
     api_usd = 0.0
     for e in entries:
@@ -2123,6 +2141,8 @@ def _sum_spend_window(entries: list[_SpendEntry], t0: float, t1: float, provider
 
 def _dominant_spend_model(entries: list[_SpendEntry], t0: float, t1: float) -> tuple[str | None, float]:
     """Return ``(top_model_name, share_of_tokens)`` in ``[t0, t1]``."""
+    if hasattr(entries, "window"):
+        return entries.window(t0, t1)[1]
     by_model: dict[str, float] = {}
     total = 0.0
     for e in entries:
@@ -2191,7 +2211,7 @@ def calibrate_panel_tokens(
     entries = _as_spend_index(spend_rows).for_vendor(vendor, account=acct, is_primary=is_primary)
     if not entries:
         return None
-    first_spend_ts = min(e[0] for e in entries)
+    first_spend_ts = entries.first_epoch if hasattr(entries, "first_epoch") else min(e[0] for e in entries)
     seg_dicts = [
         {"t0": t0, "t1": t1, "delta_pct": delta, **_sum_spend_window(entries, t0, t1, providers[0])}
         for t0, t1, delta in segs

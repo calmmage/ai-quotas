@@ -80,6 +80,9 @@ def test_tracking_endpoint_requires_same_origin_token_and_persists(ledger,tmp_pa
         assert code==200
         assert saved['tracking']['accounts'][0]['balance']['amount_usd']==15
         assert request()[1]['tracking']['accounts'][0]['balance']['amount_usd']==15
-        assert server.settings_changed.is_set()
+        assert server.tracking_changed.is_set()
+        assert not server.settings_changed.is_set()
+        assert not server.wake_event.is_set()
+        assert server.last_viewer_at == float("-inf")
     finally:
         server.shutdown();server.server_close();thread.join(3)
