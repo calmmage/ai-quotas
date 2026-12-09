@@ -19,6 +19,7 @@ POOLS = {
     ("grok", "week"): "Grok",
     ("agy", "week_gemini_pro"): "Gemini",
 }
+ADVICE_WINDOWS: tuple[tuple[str, str], ...] = (*POOLS.keys(), ("claude", "5h"))
 MAIN = {"claude": "week", "codex": "week", "grok": "week", "agy": "week_gemini_pro"}
 FRESH = timedelta(hours=6)
 EXHAUST_MARGIN = 0.8
@@ -105,6 +106,7 @@ def _read_five_hour(
 def read_pools(samples: list[dict[str, Any]], now: datetime) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """(pools with a fresh reading, accounts whose main pool has none)."""
     named = {r.get("provider") for r in samples if account_of(r)}
+    cancelled: dict[tuple[str, str | None], bool] = {}
     groups: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
     for row in samples:
         provider = row.get("provider")
@@ -113,9 +115,14 @@ def read_pools(samples: list[dict[str, Any]], now: datetime) -> tuple[list[dict[
         account = account_of(row)
         if account is None and provider in named:
             continue
-        if is_cancelled(provider, account):
+        key = (provider, account)
+        is_off = cancelled.get(key)
+        if is_off is None:
+            is_off = is_cancelled(provider, account)
+            cancelled[key] = is_off
+        if is_off:
             continue
-        groups.setdefault((provider, account), []).append(row)
+        groups.setdefault(key, []).append(row)
 
     names = labels()
     pools: list[dict[str, Any]] = []
@@ -171,7 +178,7 @@ def _append_claude_web_resets(
     now: datetime,
     out: dict[tuple[str, str | None, str], list[datetime | None]],
 ) -> bool:
-    inv = claude_reset_store.inventory_from_rows(account, rows)
+    inv = claude_reset_store.inventory_from_rows(account, rows, now=now)
     if not inv.get("checked_at"):
         return False
     for group in inv.get("groups") or []:
@@ -187,10 +194,17 @@ def _append_claude_web_resets(
 
 def banked(credit_rows: list[dict[str, Any]], now: datetime) -> dict[tuple[str, str | None, str], list[datetime | None]]:
     """Per login and quota window, expiry of each unexpired banked reset, soonest first."""
+    cancelled: dict[tuple[str, str | None], bool] = {}
     by_login: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
     for row in credit_rows:
         prov, acc = str(row.get("provider")), account_of(row)
-        by_login.setdefault((prov, acc), []).append(row)
+        key = (prov, acc)
+        is_off = cancelled.get(key)
+        if is_off is None:
+            is_off = is_cancelled(prov, acc)
+            cancelled[key] = is_off
+        if not is_off:
+            by_login.setdefault(key, []).append(row)
 
     out: dict[tuple[str, str | None, str], list[datetime | None]] = {}
     for (provider, account), rows in by_login.items():

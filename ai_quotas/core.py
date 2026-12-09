@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from calendar import monthrange
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -110,8 +111,12 @@ def hours_until(resets_at: str | None, now: datetime) -> float | None:
 
 
 def load_samples(
-    path: str | Path | None = None, *, all_accounts: bool = False,
-    latest_only: bool = False, since: datetime | None = None,
+    path: str | Path | None = None,
+    *,
+    all_accounts: bool = False,
+    latest_only: bool = False,
+    since: datetime | None = None,
+    windows: Iterable[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Stored quota rows, retired windows dropped.
 
@@ -123,7 +128,9 @@ def load_samples(
     ``since`` reads and filters recent observations for a lightweight trend.
     """
     p = resolve_samples_path(path)
-    stored = load_stored_samples(p, latest_only=latest_only, since=since)
+    stored = load_stored_samples(
+        p, latest_only=latest_only, since=since, windows=windows,
+    )
     rows = normalize_sample_history(stored, since=since)
     return rows if all_accounts else split_accounts(rows)[0]
 

@@ -7,6 +7,7 @@ import contextlib
 import os
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Literal
@@ -28,6 +29,7 @@ from ai_quotas.tui_modals import (
     copy_to_clipboard,
     open_browser,
 )
+from ai_quotas.ui_log import log_ui_event
 
 CELL_ASPECT = 2.0
 MIN_WIDE_COLS = 100
@@ -82,7 +84,8 @@ class QuotasTuiApp(App[ExitAction | None]):
         self._plumbing_expanded = False
         self._filter_query = ""
         self._active_id: str | None = None
-        self._cache: dict[str, PreviewResult] = {}
+        self._cache: dict[str, tuple[int, PreviewResult]] = {}
+        self._loading: tuple[str, int] | None = None
         self._gen = 0
         self._first_row_by_lane: list[str] = []
 
@@ -100,9 +103,12 @@ class QuotasTuiApp(App[ExitAction | None]):
         self._apply_layout(self.size.width, self.size.height)
         self._rebuild_options(select_id=self._initial_id)
         self.query_one("#items", OptionList).focus()
+        log_ui_event("tui_open", self._initial_id, f"{self.size.width}x{self.size.height}")
 
     def on_resize(self, event: events.Resize) -> None:
         self._apply_layout(event.size.width, event.size.height)
+        if self._active_id and not self._active_id.startswith("__toggle:"):
+            self.call_after_refresh(self._refresh_if_width_changed, self._active_id)
 
     def on_key(self, event: events.Key) -> None:
         if event.key == "enter" and len(self.screen_stack) == 1 and isinstance(self.focused, VerticalScroll):
@@ -139,22 +145,44 @@ class QuotasTuiApp(App[ExitAction | None]):
             self.query_one("#preview-body", Static).update(Text("Press Enter or → to expand.", style="dim"))
             self._update_keys_bar(None)
 
+    def _preview_width(self) -> int:
+        pane_w = self.query_one("#preview-pane", VerticalScroll).size.width
+        return max(60, pane_w - 4) if pane_w > 0 else 0
+
+    def _refresh_if_width_changed(self, item_id: str) -> None:
+        if self._active_id != item_id:
+            return
+        width = self._preview_width()
+        cached = self._cache.get(item_id)
+        if width > 0 and (cached is None or cached[0] != width):
+            self._select_item(item_id)
+
     def _select_item(self, item_id: str) -> None:
         item = self._items_by_id.get(item_id)
         if item is None:
             return
         self._active_id = item_id
+        width = self._preview_width()
+        if width == 0:  # wait for first layout pass before computing responsive previews
+            self._set_preview_header(item, "loading…")
+            self.query_one("#preview-body", Static).update(Text(f"Loading {item.title}…", style="dim"))
+            self._update_keys_bar(item)
+            self.call_after_refresh(self._refresh_if_width_changed, item_id)
+            return
         cached = self._cache.get(item_id)
-        self._set_preview_header(item, cached.status if cached else "loading…")
-        if cached is not None:
-            self.query_one("#preview-body", Static).update(Text.from_ansi(cached.body))
+        if cached is not None and cached[0] == width:
+            self._set_preview_header(item, cached[1].status)
+            self.query_one("#preview-body", Static).update(Text.from_ansi(cached[1].body))
             self._update_keys_bar(item)
             return
+        if self._loading == (item_id, width):
+            return
+        self._set_preview_header(item, "loading…")
         self.query_one("#preview-body", Static).update(Text(f"Loading {item.title}…", style="dim"))
         self._update_keys_bar(item)
         self._gen += 1
         gen = self._gen
-        width = max(60, self.query_one("#preview-pane", VerticalScroll).size.width - 4)
+        self._loading = (item_id, width)
         threading.Thread(
             target=self._load_preview_worker,
             args=(item, gen, width),
@@ -162,14 +190,20 @@ class QuotasTuiApp(App[ExitAction | None]):
         ).start()
 
     def _load_preview_worker(self, item: CommandItem, gen: int, width: int) -> None:
+        t0 = time.perf_counter()
         res = render_preview(item, path=self._path, width=width, parser=self._parser, color=True)
+        ms = round((time.perf_counter() - t0) * 1000)
+        ok = not res.status.startswith("error:")
+        log_ui_event("tui_tab" if ok else "tui_error", item.id, f"w={width} {ms}ms · {res.status}", ok=ok)
         if not self.is_running:
             return
         with contextlib.suppress(RuntimeError):
-            self.call_from_thread(self._apply_preview, gen, res)
+            self.call_from_thread(self._apply_preview, gen, width, res)
 
-    def _apply_preview(self, gen: int, res: PreviewResult) -> None:
-        self._cache[res.item.id] = res
+    def _apply_preview(self, gen: int, width: int, res: PreviewResult) -> None:
+        self._cache[res.item.id] = (width, res)
+        if self._loading == (res.item.id, width):
+            self._loading = None
         if gen != self._gen or self._active_id != res.item.id:
             return
         self._set_preview_header(res.item, res.status)
@@ -212,7 +246,7 @@ class QuotasTuiApp(App[ExitAction | None]):
             self._toggle_zoom()
         elif item.kind == "web":
             cached = self._cache.get(item.id)
-            url = cached.open_url if cached and cached.open_url else resolve_monitor_url()
+            url = cached[1].open_url if cached and cached[1].open_url else resolve_monitor_url()
             open_browser(url)
             self.notify(f"Opened {url}")
         elif item.hint_only:
@@ -230,6 +264,8 @@ class QuotasTuiApp(App[ExitAction | None]):
         main.set_class(zoomed, "zoomed")
         (self.query_one("#preview-pane", VerticalScroll) if zoomed else self.query_one("#items", OptionList)).focus()
         self._update_keys_bar(self._items_by_id.get(self._active_id or ""))
+        if self._active_id and not self._active_id.startswith("__toggle:"):
+            self.call_after_refresh(self._refresh_if_width_changed, self._active_id)
 
     @on(OptionList.OptionHighlighted, "#items")
     def on_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
@@ -304,7 +340,8 @@ class QuotasTuiApp(App[ExitAction | None]):
         item = self._items_by_id.get(self._active_id or "")
         if item is None:
             return
-        res = self._cache.get(item.id) or render_preview(item, path=self._path, parser=self._parser, color=True)
+        cached = self._cache.get(item.id)
+        res = cached[1] if cached is not None else render_preview(item, path=self._path, parser=self._parser, color=True)
         self.exit(ExitAction("print", text=res.body))
 
     def action_copy_cmd(self) -> None:
@@ -319,6 +356,7 @@ class QuotasTuiApp(App[ExitAction | None]):
         if isinstance(self.focused, Input) or not self._active_id:
             return
         self._cache.pop(self._active_id, None)
+        self._loading = None
         self._select_item(self._active_id)
 
     def action_show_keys(self) -> None:

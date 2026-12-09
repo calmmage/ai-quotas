@@ -35,7 +35,7 @@ header.top .live { color:#8a8f98; }
 .controls button {
   display:inline-flex; align-items:center; justify-content:center;
   min-width:2rem; height:1.75rem; padding:0 8px; border:1px solid #333843; background:#1a1e27; color:#e8e8e8;
-  border-radius:6px; cursor:pointer; font:inherit; font-weight:600; line-height:1.2; white-space:nowrap;
+  border-radius:6px; cursor:pointer; font:inherit; font-weight:600; line-height:1.5; white-space:nowrap;
 }
 .controls button { transition:border-color .1s ease-out, background-color .1s ease-out, transform .1s ease-out; }
 @media (hover:hover) {
@@ -948,7 +948,10 @@ function boot() {
     b.addEventListener('click', () => setCols(Number(b.dataset.cols), true));
   });
   document.querySelectorAll('.controls button[data-span]').forEach(b => {
-    b.addEventListener('click', () => range.setSpan(Number(b.dataset.span)));
+    b.addEventListener('click', () => {
+      if (typeof quotaLogEvent === 'function') quotaLogEvent('range_span', b.textContent.trim(), `days=${b.dataset.span}`);
+      range.setSpan(Number(b.dataset.span));
+    });
   });
   let spanFrame = 0;
   range.subscribe(() => {

@@ -38,11 +38,11 @@ _WEEKLY_REVIEW = CommandItem(
 _DIGEST_ITEMS = (
     CommandItem(
         "table", "Table", "ai-quotas --plain",
-        "Per-account remaining, spent, reset ETA, banked resets", "view",
+        "Availability squares, remaining, spent, reset ETA", "view",
     ),
     CommandItem(
         "advice", "Advice", "ai-quotas advice",
-        "Use more / use less, remaining $ & workdays", "view", subparser="advice",
+        "Availability squares, use more / use less, capacity", "view", subparser="advice",
     ),
     CommandItem(
         "morning", "Morning", "ai-quotas morning",

@@ -299,7 +299,11 @@ def sample_provider_histories(path: Path):
 
 
 def load_samples(
-    path: str | Path, *, latest_only: bool = False, since: datetime | None = None,
+    path: str | Path,
+    *,
+    latest_only: bool = False,
+    since: datetime | None = None,
+    windows: Iterable[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     p = Path(path).expanduser()
     if since is not None and is_database(p):
@@ -308,10 +312,21 @@ def load_samples(
         # Stored timestamps carry the sampler's offset. Widen the indexed
         # text bound by a day, then filter by observation time in core.
         day = datetime.fromtimestamp(since.timestamp() - 86400, timezone.utc).date().isoformat()
+        pairs = list(windows) if windows else []
         with closing(sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as conn:
-            rows = conn.execute(
-                "SELECT payload_json FROM quota_samples WHERE ts >= ? ORDER BY ts, id", (day,),
-            ).fetchall()
+            if pairs:
+                conds = " OR ".join("(provider = ? AND quota_window = ?)" for _ in pairs)
+                params: list[Any] = [day, *(x for pair in pairs for x in pair), day]
+                rows = conn.execute(
+                    f"SELECT payload_json FROM quota_samples WHERE ts >= ? AND (({conds}) "
+                    "OR id IN (SELECT MAX(id) FROM quota_samples WHERE ts >= ? GROUP BY provider, account)) "
+                    "ORDER BY ts, id",
+                    params,
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload_json FROM quota_samples WHERE ts >= ? ORDER BY ts, id", (day,),
+                ).fetchall()
         return [json.loads(raw) for (raw,) in rows]
     if latest_only and is_database(p):
         if not p.is_file():
@@ -469,25 +484,51 @@ def load_reset_credits(path: str | Path) -> list[dict[str, Any]]:
         return rows
     since = min(str(r.get("ts") or "") for r in assumed)
     providers = sorted({str(r.get("provider")) for r in assumed})
-    windows = sorted({str(r.get("scope") or "week") for r in assumed})
-    return retire_redeemed(rows, _quota_rows_since(p, providers, since, windows))
+    scopes = sorted({str(r.get("scope") or "week") for r in assumed})
+    return retire_redeemed(rows, _quota_rows_since(p, providers, since, scopes=scopes))
 
 
-def _quota_rows_since(p: Path, providers: list[str], since: str, windows: list[str]) -> list[dict[str, Any]]:
+def _quota_rows_since(
+    p: Path,
+    providers: list[str],
+    since: str,
+    *,
+    scopes: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """Quota rows of ``providers`` from ``since`` (ISO text) on — for refill evidence."""
     if not is_database(p):
         return [r for r in _load_jsonl(p) if r.get("provider") in providers]
     if not p.is_file():
         return []
-    marks = ",".join("?" for _ in providers)
-    scopes = ",".join("?" for _ in windows)
+    pmarks = ",".join("?" for _ in providers)
+    params: list[Any] = [*providers]
+    win_clause = ""
+    if scopes:
+        wmarks = ",".join("?" for _ in scopes)
+        win_clause = f"AND quota_window IN ({wmarks}) "
+        params.extend(scopes)
+    params.append(since[:10])
     with _database(p) as conn:
-        return _payloads(conn.execute(
-            f"SELECT payload_json FROM quota_samples WHERE provider IN ({marks}) "
-            f"AND quota_window IN ({scopes}) AND status='ok' AND used_percent IS NOT NULL "
-            "AND substr(ts, 1, 10) >= substr(?, 1, 10) ORDER BY id",
-            (*providers, *windows, since),
-        ))
+        found = conn.execute(
+            f"SELECT ts, provider, quota_window, status, used_percent, resets_at, "
+            f"COALESCE(account, json_extract(payload_json, '$.account')) "
+            f"FROM quota_samples WHERE provider IN ({pmarks}) {win_clause}"
+            "AND status = 'ok' AND used_percent IS NOT NULL "
+            "AND ts >= ? ORDER BY id",
+            params,
+        ).fetchall()
+    return [
+        {
+            "ts": row[0],
+            "provider": row[1],
+            "window": row[2],
+            "status": row[3],
+            "used_percent": row[4],
+            "resets_at": row[5],
+            "account": row[6],
+        }
+        for row in found
+    ]
 
 
 _RESET_INSERT = """

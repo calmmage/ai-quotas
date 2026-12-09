@@ -36,8 +36,9 @@ header .live { color:#4a4a4a; }
 .controls .range-note { color:#4a4a4a; font-size:12px; font-weight:400; }
 .controls label { color:#555; }
 .controls button {
-  min-width:2.2rem; height:2rem; border:1px solid #ccc; background:#fff; border-radius:6px;
-  cursor:pointer; font:inherit; font-weight:600;
+  display:inline-flex; align-items:center; justify-content:center;
+  min-width:2rem; height:1.75rem; padding:0 8px; border:1px solid #ccc; background:#fff; border-radius:6px;
+  cursor:pointer; font:inherit; font-weight:600; line-height:1.5; white-space:nowrap;
 }
 .controls button { transition:border-color .1s ease-out, background-color .1s ease-out, transform .1s ease-out; }
 @media (hover:hover) {
@@ -754,7 +755,10 @@ function boot() {
     b.addEventListener('click', () => setCols(Number(b.dataset.cols), true));
   });
   document.querySelectorAll('.controls button[data-span]').forEach(b => {
-    b.addEventListener('click', () => range.setSpan(Number(b.dataset.span)));
+    b.addEventListener('click', () => {
+      if (typeof quotaLogEvent === 'function') quotaLogEvent('range_span', b.textContent.trim(), `days=${b.dataset.span}`);
+      range.setSpan(Number(b.dataset.span));
+    });
   });
   let spanFrame = 0;
   range.subscribe(() => {

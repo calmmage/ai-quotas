@@ -67,6 +67,7 @@ __VIEW_MODE_JS__
       button:hover:not(:disabled) { border-color: var(--border-strong); background: #182030; color: var(--text); transform: translateY(-1px); }
       button.refresh-btn:hover:not(:disabled) { background: rgba(59, 130, 246, 0.3); border-color: rgba(120, 200, 255, 0.7); }
     }
+    button:active:not(:disabled) { transform: scale(0.97); }
     button:disabled { opacity: 0.7; cursor: wait; }
     button.active { border-color: rgba(120, 200, 255, 0.55); color: #a9dcff; }
     button.icon-btn { padding: 7px 9px; min-width: 34px; }
@@ -239,7 +240,7 @@ __VIEW_MODE_JS__
     html[data-view="phone"] body { padding: 12px 12px 28px; }
     @media (prefers-reduced-motion: reduce) {
       *, #tip, #info { transition: none !important; animation: none !important; }
-      .square:hover, button:hover:not(:disabled) { transform: none; }
+      .square:hover, button:hover:not(:disabled), button:active:not(:disabled) { transform: none; }
     }
   </style>
 </head>
@@ -317,10 +318,23 @@ __VIEW_MODE_JS__
       const open = !infoEl.classList.contains('on');
       if (open) place(infoBtn, infoEl);
       infoEl.classList.toggle('on', open);
+      logSqEvent('squares_info', open ? 'open' : 'close', '');
     });
 
     function apiUrl(suffix) {
       return (/\/squares(\/|$)/.test(location.pathname) ? '../api/squares' : './api/squares') + suffix;
+    }
+    function logSqEvent(event, target, detail, ok = true) {
+      if (!isLocalHost || typeof fetch !== 'function' || !/^https?:$/.test(location.protocol)) return;
+      try {
+        const u = /\/squares(\/|$)/.test(location.pathname) ? '../api/ui-event' : './api/ui-event';
+        fetch(u, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ event: String(event || ''), target: String(target || ''), detail: String(detail || ''), ok: !!ok }),
+          keepalive: true,
+        }).catch(() => {});
+      } catch (_) {}
     }
     const fmtPct = v => v == null ? '—' : `${Math.round(v)}%`;
     function hhmm(iso) {
@@ -345,7 +359,9 @@ __VIEW_MODE_JS__
       if (typeof data.refresh_token === 'string') refreshToken = data.refresh_token;
       if (typeof data.can_refresh === 'boolean') canRefresh = data.can_refresh;
       if (typeof data.live_url === 'string' && data.live_url) liveUrl = data.live_url;
-      if (!canRefresh) {
+      if (canRefresh) {
+        refreshBtn.dataset.tip = 'Recheck every quota right now';
+      } else {
         refreshBtn.dataset.tip = liveUrl ? 'Saved copy · opens your Mac page and rechecks there' : 'Saved copy · recheck runs on your Mac page';
       }
       const hidden = data.hidden_count || 0;
@@ -460,12 +476,13 @@ __VIEW_MODE_JS__
         } catch (_) { /* no live server: the saved copy below */ }
       }
       try {
-        const res = await fetch('./data.json', { cache: 'no-store' });
+        const res = await fetch(showAll ? './data-all.json' : './data.json', { cache: 'no-store' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         staticMirror = true;
         renderSquares(await res.json());
       } catch (err) {
         ageEl.textContent = `failed to load (${err.message})`;
+        logSqEvent('squares_load_error', showAll ? 'data-all.json' : 'data.json', err.message, false);
       }
     }
 
@@ -498,11 +515,14 @@ __VIEW_MODE_JS__
           renderSquares(body);
           const failed = body.recheck_failed || 0;
           outcome = failed ? ['partial', `${failed} not rechecked`] : ['done', 'Rechecked'];
+          logSqEvent('squares_refresh', showAll ? 'all' : 'active', `${(body.squares || []).length} cards · failed=${failed}`, failed === 0);
         } else {
           setNote(body.error || `Recheck failed (HTTP ${res.status})`);
+          logSqEvent('squares_refresh', 'error', body.error || `HTTP ${res.status}`, false);
         }
       } catch (err) {
         setNote(`Recheck failed: ${err.message}`);
+        logSqEvent('squares_refresh', 'error', err.message, false);
       } finally {
         refreshing = false;
         refreshBtn.disabled = false;
@@ -512,12 +532,12 @@ __VIEW_MODE_JS__
       }
     }
 
-    toggleAllBtn.addEventListener('click', () => { showAll = !showAll; load(); });
+    toggleAllBtn.addEventListener('click', () => { showAll = !showAll; logSqEvent('squares_toggle_all', showAll ? 'all' : 'active', ''); load(); });
     refreshBtn.addEventListener('click', () => recheckNow());
 
     // The saved copy beside the page paints at once; live readings replace it.
     let livePainted = false;
-    const isLocalHost = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+    const isLocalHost = /^(127\.0\.0\.1|localhost|quotas|home|simple)$/i.test(location.hostname);
     const initialStatic = (!showAll ? fetch('./data.json', { cache: 'no-store' })
       .then(r => r.ok ? r.json() : null)
       .then(d => {

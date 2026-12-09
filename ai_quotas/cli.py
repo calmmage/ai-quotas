@@ -1886,16 +1886,26 @@ def _cmd_pick(args: argparse.Namespace, path: Path) -> int:
 def _cmd_advice(args: argparse.Namespace, path: Path) -> int:
     """Which models need more usage. Reads stored readings; never samples."""
     from datetime import timedelta
+    import time
 
-    from ai_quotas import advice
+    from ai_quotas import advice, advice_pools
+    from ai_quotas.ui_log import log_ui_event
 
+    t0 = time.perf_counter()
     now = datetime.now(timezone.utc)
-    samples = core.load_samples(path, all_accounts=True, since=now - timedelta(days=30))
+    samples = core.load_samples(
+        path,
+        all_accounts=True,
+        since=now - timedelta(days=30),
+        windows=advice_pools.ADVICE_WINDOWS,
+    )
     report = advice.build(samples, load_reset_credits(path), now=now)
     reason = None
     if args.gate:
         reason = advice.gate(report, now=now)
         if reason is None:
+            ms = round((time.perf_counter() - t0) * 1000)
+            log_ui_event("advice_gate", "skip", f"not due · {ms}ms")
             return 3  # not due at this launch: print nothing
     if args.json:
         print(json.dumps({**report, "reason": reason}, indent=2, ensure_ascii=False, default=str))
@@ -1914,33 +1924,53 @@ def _cmd_advice(args: argparse.Namespace, path: Path) -> int:
             when = f"{now.astimezone():%a %-d %b %H:%M}" + (f" · {reason}" if reason else "")
             dim = ("\033[2m", "\033[0m") if color else ("", "")
             print(f"\n  {dim[0]}{when}{dim[1]}\n" + block + "\n\n" + brief(report, color=color))
+            ms = round((time.perf_counter() - t0) * 1000)
+            log_ui_event("advice_gate", "shown", f"{reason or 'due'} · {len(accounts)} accounts · {ms}ms")
             return 0
-    print("\n" + advice.render(report, reason=reason, color=color))
+    text = advice.render(report, reason=reason, color=color)
+    has_squares = False
+    if sys.stdout.isatty():  # Petr, 8 Dec 2026: the squares lead the advice too; agents' pipes stay text
+        from ai_quotas.availability_term import current
+
+        squares = current(color=color)
+        has_squares = bool(squares)
+        text = f"{squares}\n\n{text}" if squares else text
+    print("\n" + text)
+    ms = round((time.perf_counter() - t0) * 1000)
+    log_ui_event("advice_render", "tty" if sys.stdout.isatty() else "pipe",
+                 f"squares={int(has_squares)} more={len(report.get('more') or [])} less={len(report.get('less') or [])} · {ms}ms")
     return 0
 
 
 def _cmd_availability(args: argparse.Namespace, path: Path) -> int:
     """Weekly availability squares (the dashboard's first panel) in the terminal, or as a PNG."""
     from ai_quotas import availability
+    from ai_quotas.ui_log import log_ui_event
 
     accounts, written = availability.load()
     if not accounts:
-        print("no fresh dashboard data (panels.json): run `ai-quotas sample` or `make deploy`", file=sys.stderr)
+        msg = "no fresh dashboard data (panels.json): run `ai-quotas sample` or `make deploy`"
+        print(msg, file=sys.stderr)
+        log_ui_event("availability_error", "panels.json", msg, ok=False)
         return 2
     if args.png:
         from ai_quotas.availability_png import availability_png
 
         png = availability_png(accounts, written=written)
         if not png:
-            print("PNG needs Pillow: `uv sync` (dependency group `report`)", file=sys.stderr)
+            msg = "PNG needs Pillow: `uv sync` (dependency group `report`)"
+            print(msg, file=sys.stderr)
+            log_ui_event("availability_error", "png", msg, ok=False)
             return 2
         Path(args.png).write_bytes(png)
         print(args.png)
+        log_ui_event("availability_render", "png", f"{len(accounts)} accounts · {len(png)}B -> {args.png}")
         return 0
     from ai_quotas.availability_term import render
 
     color = args.color == "always" or (args.color == "auto" and sys.stdout.isatty() and not os.getenv("NO_COLOR"))
     print("\n" + render(accounts, written=written, color=color))
+    log_ui_event("availability_render", "term", f"{len(accounts)} accounts · color={int(color)}")
     return 0
 
 

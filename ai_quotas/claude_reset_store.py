@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ai_quotas.accounts import normalize_account, stamp
 from ai_quotas.paths import samples_path
 from ai_quotas.reset_credits import WEB_SOURCE, credit_row, none_row
-from ai_quotas.storage import append_reset_credits, account_reset_rows
+from ai_quotas.storage import account_reset_rows, append_reset_credits
 
 
 def _account(value: str) -> str:
@@ -23,11 +23,11 @@ def record(account: str, groups: list[dict], *, path: str | Path | None = None,
            error: str | None = None, observed_at: datetime | None = None) -> dict:
     """Append a complete check atomically (including an explicit verified empty list)."""
     account = _account(account)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if observed_at is not None:
         if observed_at.utcoffset() is None or observed_at > now:
             raise ValueError("An imported observation requires its original timestamp")
-        now = observed_at.astimezone(timezone.utc)
+        now = observed_at.astimezone(UTC)
     ts = now.isoformat(timespec="microseconds")
     rows = []
     if error is not None:
@@ -50,7 +50,7 @@ def record(account: str, groups: list[dict], *, path: str | Path | None = None,
             expiry = datetime.fromisoformat(str(group.get("expires_at")).replace("Z", "+00:00"))
             if expiry.tzinfo is None or expiry <= now:
                 raise ValueError("Expected an absolute future Claude reset expiry")
-            expires_at = expiry.astimezone(timezone.utc).isoformat()
+            expires_at = expiry.astimezone(UTC).isoformat()
             key = scope, expires_at
             for _ in range(count):
                 # Claude can group indistinguishable credits without exposing IDs.
@@ -74,7 +74,7 @@ def inventory(account: str, path: str | Path | None = None) -> dict:
     return inventory_from_rows(account, history)
 
 
-def inventory_from_rows(account: str, rows: list[dict]) -> dict:
+def inventory_from_rows(account: str, rows: list[dict], *, now: datetime | None = None) -> dict:
     account = _account(account)
     history = [r for r in rows if r.get("source") == WEB_SOURCE and r.get("account") == account]
     result = {"account": account, "status": "unknown", "groups": [],
@@ -90,9 +90,9 @@ def inventory_from_rows(account: str, rows: list[dict]) -> dict:
     checked_at = max((r["ts"] for r in verified), default=None)
     result["checked_at"] = checked_at
     counts: Counter[tuple[str, str, str]] = Counter()
-    now = datetime.now(timezone.utc)
+    ref = now.astimezone(UTC) if now is not None else datetime.now(UTC)
     for row in verified:
-        if row["ts"] == checked_at and row["status"] == "available" and datetime.fromisoformat(row["expires_at"]) > now:
+        if row["ts"] == checked_at and row["status"] == "available" and datetime.fromisoformat(row["expires_at"]) > ref:
             counts[row["title"], row["scope"], row["expires_at"]] += 1
     result["groups"] = [
         {"title": title, "scope": scope, "expires_at": expires_at, "count": count}

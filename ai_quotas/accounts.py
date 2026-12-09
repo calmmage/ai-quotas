@@ -28,6 +28,7 @@ import os
 import re
 import socket
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Iterable
 
 DEVICE_ENV = "AI_QUOTAS_DEVICE"
@@ -55,10 +56,8 @@ def device_id() -> str:
     return host or "unknown"
 
 
-def normalize_account(value: Any) -> str | None:
-    """Lower-cased email, or None when ``value`` is not an email."""
-    if not isinstance(value, str):
-        return None
+@lru_cache(maxsize=512)
+def _normalize_account_str(value: str) -> str | None:
     text = value.strip().lower()
     if not text or " " in text or "@" not in text:
         return None
@@ -66,6 +65,11 @@ def normalize_account(value: Any) -> str | None:
     if not local or not domain:
         return None
     return text
+
+
+def normalize_account(value: Any) -> str | None:
+    """Lower-cased email, or None when ``value`` is not an email."""
+    return _normalize_account_str(value) if isinstance(value, str) else None
 
 
 def account_of(row: dict[str, Any]) -> str | None:

@@ -47,3 +47,28 @@ def test_terminal_and_picture_show_every_account():
     png = availability_png(accounts, written=None)
     assert png is None or png.startswith(b"\x89PNG")  # None only without Pillow
     assert availability_png([], written=None) is None
+
+
+def test_small_accounts_fit_one_row_in_tui_width():
+    small = [
+        availability.Account(f"Acc {i}", "codex", False, (availability.Bar("", 50, 1e8, "#568fc6"),))
+        for i in range(8)
+    ]
+    lines = render(small, written=None, color=True, columns=88).splitlines()
+    # All 8 small accounts land on a single row (Acc 0 and Acc 7 share the name line)
+    assert "Acc 0" in lines[-1] and "Acc 7" in lines[-1]
+
+
+def test_ui_log_writes_jsonl(tmp_path, monkeypatch):
+    import json
+
+    from ai_quotas.ui_log import log_ui_event
+
+    log_file = tmp_path / "ui-events.jsonl"
+    monkeypatch.setenv("AI_QUOTAS_UI_EVENTS", str(log_file))
+    log_ui_event("availability_render", "term", "7 big · 8 small", ok=True)
+    log_ui_event("availability_error", "panels.json", "stale", ok=False)
+    rows = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2
+    assert rows[0]["event"] == "availability_render" and rows[0]["ok"] is True
+    assert rows[1]["event"] == "availability_error" and rows[1]["ok"] is False

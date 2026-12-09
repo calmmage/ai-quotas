@@ -34,7 +34,7 @@ function quotaSubVisionHtml(metaLine) {
 
 function quotaHasLiveApi() {
   if (typeof location === 'undefined') return false;
-  if (location.hostname === '127.0.0.1' || location.hostname === 'localhost') return true;
+  if (/^(127\.0\.0\.1|localhost|quotas|home|simple)$/i.test(location.hostname)) return true;
   return !!(quotaSanityData && quotaSanityData.settings_url);
 }
 

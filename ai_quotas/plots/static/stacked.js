@@ -535,6 +535,7 @@ function quotaStackedControls() {
   cb.onchange = e => {
     quotaStackedShowStacks=e.target.checked;
     quotaLayoutSave('quota-stack-accounts',String(quotaStackedShowStacks));
+    if (typeof quotaLogEvent === 'function') quotaLogEvent('stack_accounts', quotaStackedShowStacks ? 'on' : 'off', '');
     render(window._quotaRawData);
   };
   controls.insertBefore(label,controls.querySelector('.layout-controls'));

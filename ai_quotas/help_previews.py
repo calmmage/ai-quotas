@@ -111,22 +111,44 @@ def format_money_text(*, path: Path, color: bool = True) -> tuple[str, str]:
     return "\n".join(lines), status
 
 
-def _preview_table(*, path: Path, color: bool, **_: Any) -> tuple[str, str]:
+def _with_squares(body: str, *, width: int, color: bool) -> str:
+    """Weekly availability squares first (Petr, 8 Dec 2026: «make this new view part of the first tab»)."""
+    from ai_quotas.availability_term import current
+
+    try:
+        squares = current(color=color, columns=width)
+    except Exception:  # a broken panels.json must not blank the tab
+        squares = ""
+    return f"{squares}\n\n{body}" if squares else body
+
+
+def _preview_table(*, path: Path, width: int, color: bool, **_: Any) -> tuple[str, str]:
     from ai_quotas import core, quick_table
 
     samples = core.load_samples(path, all_accounts=True, latest_only=True) if path.exists() else []
     if not samples:
-        return "No cached quota samples yet — run ai-quotas sample.", "no samples"
+        return _with_squares("No cached quota samples yet — run ai-quotas sample.", width=width, color=color), "no samples"
     body = capture_stdout(lambda: quick_table.print_quick_table(samples, path=path, sort_by="period", color=color))
-    return body, f"{len(samples)} latest readings"
+    return _with_squares(body, width=width, color=color), f"{len(samples)} latest readings"
 
 
 def _preview_advice(*, path: Path, width: int, color: bool, **_: Any) -> tuple[str, str]:
-    from ai_quotas import advice, advice_render
+    from ai_quotas import advice, advice_pools, advice_render, core
 
-    samples = recent_samples(path, days=30, all_accounts=True)
-    report = advice.build(samples, _load_credits(path), now=datetime.now(UTC))
-    body = advice_render.render(report, color=color, width=max(60, width)).strip("\n")
+    now = datetime.now(UTC)
+    samples = (
+        core.load_samples(
+            path,
+            all_accounts=True,
+            since=now - timedelta(days=30),
+            windows=advice_pools.ADVICE_WINDOWS,
+        )
+        if path.exists()
+        else []
+    )
+    report = advice.build(samples, _load_credits(path), now=now)
+    body = _with_squares(advice_render.render(report, color=color, width=max(60, width)).strip("\n"),
+                         width=width, color=color)
     more_n = len(report.get("more") or [])
     less_n = len(report.get("less") or [])
     return body, f"{more_n} use-more · {less_n} use-less"

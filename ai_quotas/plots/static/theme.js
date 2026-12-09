@@ -9,6 +9,7 @@
     localStorage.setItem(KEY, t);
     const wantNight = t === "night";
     if (wantNight === isNightHere()) return;
+    if (typeof quotaLogEvent === "function") quotaLogEvent("theme_switch", t, "");
     location.href = wantNight ? NIGHT : DAY;
   }
   document.querySelectorAll("[data-theme]").forEach((btn) => {

@@ -21,6 +21,7 @@ Lifecycle is *derived* from the sample history (``credit_states``):
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Any
 
 KIND = "reset_credit"
@@ -114,11 +115,16 @@ def _now(now: datetime | None) -> datetime:
     return now if now.tzinfo else now.replace(tzinfo=timezone.utc)
 
 
-def _grant_second(value: Any) -> str | None:
+@lru_cache(maxsize=1024)
+def _grant_second_str(value: str) -> str | None:
     dt = parse_ts(value)
     if dt is None:
         return None
     return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _grant_second(value: Any) -> str | None:
+    return _grant_second_str(value) if isinstance(value, str) else None
 
 
 def _identities(items: list[tuple[datetime, dict[str, Any]]]) -> dict[str, str]:
