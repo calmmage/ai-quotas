@@ -827,7 +827,11 @@ def _vendor_panel_payload(
     tpp = (
         cal["tokens_per_pct"]
         if cal is not None
-        else tokens_per_percent(df, resets, spend_rows, vendor, PRIMARY_SERIES.get(vendor))
+        else (
+            None
+            if tier_start is not None
+            else tokens_per_percent(df, resets, spend_rows, vendor, PRIMARY_SERIES.get(vendor))
+        )
     )
     series_payload = []
     tick_payload = []
@@ -1093,6 +1097,76 @@ def _attach_panel_sanity_alerts(panels: list[dict], alerts: list[dict]) -> None:
         panel["sanity_alerts"] = matched
 
 
+def _estimate_tokens_per_pct(
+    refs: list[tuple[float, float, float, int | None]],
+    t_usd: float,
+    t_mult: int | None,
+) -> float | None:
+    if t_mult and t_mult > 0:
+        same = next((r_tpp for r_tpp, _, _, r_mult in refs if r_mult == t_mult), None)
+        if same is not None:
+            return same
+        scaled = next(
+            (r_tpp * (t_mult / r_mult) for r_tpp, _, _, r_mult in refs if r_mult and r_mult > 0),
+            None,
+        )
+        if scaled is not None:
+            return scaled
+    return next(
+        (r_tpp * (t_usd / r_usd) for r_tpp, _, r_usd, _ in refs if 0.9 <= (t_usd / r_usd) <= 1.1),
+        None,
+    )
+
+
+def _calibrated_provider_refs(
+    panels: list[dict],
+) -> dict[str, list[tuple[float, float, float, int | None]]]:
+    refs_by_provider: dict[str, list[tuple[float, float, float, int | None]]] = {}
+    for p in panels:
+        if not p.get("configured") or (p.get("google_ai_billing") or {}).get("cancelled"):
+            continue
+        sub = p.get("subscription") or {}
+        r_usd = float(sub.get("monthly_usd") or 0.0)
+        cal = p.get("token_calibration")
+        if r_usd <= 0 or not isinstance(cal, dict):
+            continue
+        r_tpp = float(cal.get("tokens_per_pct") or 0.0)
+        r_burn = float(cal.get("burn_pct_sampled") or 0.0)
+        if r_tpp <= 0 or r_burn < 5.0:
+            continue
+        prov = str(p.get("provider") or sub.get("provider") or "").lower()
+        r_mult = subscriptions._plan_multiplier(prov, sub.get("plan"))
+        refs_by_provider.setdefault(prov, []).append((r_tpp, r_burn, r_usd, r_mult))
+    for refs in refs_by_provider.values():
+        refs.sort(key=lambda item: item[1], reverse=True)
+    return refs_by_provider
+
+
+def _fill_uncalibrated_series_tokens_per_pct(panels: list[dict]) -> None:
+    """Estimate display tokens_per_pct on newly upgraded paid panels from calibrated siblings."""
+    refs_by_provider = _calibrated_provider_refs(panels)
+    for panel in panels:
+        if not panel.get("configured") or (panel.get("google_ai_billing") or {}).get("cancelled"):
+            continue
+        if panel.get("token_calibration") is not None:
+            continue
+        sub = panel.get("subscription") or {}
+        t_usd = float(sub.get("monthly_usd") or 0.0)
+        if t_usd <= 0:
+            continue
+        non_dim = [s for s in (panel.get("series") or []) if not s.get("dim")]
+        if not non_dim or any(s.get("tokens_per_pct") is not None for s in non_dim):
+            continue
+        prov = str(panel.get("provider") or sub.get("provider") or "").lower()
+        t_mult = subscriptions._plan_multiplier(prov, sub.get("plan"))
+        est_tpp = _estimate_tokens_per_pct(refs_by_provider.get(prov, []), t_usd, t_mult)
+        if est_tpp and est_tpp > 0:
+            rounded = round(est_tpp, 4)
+            for s in non_dim:
+                s["tokens_per_pct"] = rounded
+                s["tokens_per_pct_estimated"] = True
+
+
 def write_subscription_snapshot(out_root: Path, payload: dict) -> None:
     """Publish the same subscription controls and data without the chart series."""
     panel_fields = ("vendor", "provider", "account", "account_alias", "source", "subscription")
@@ -1132,6 +1206,7 @@ def write_panels(
         )
         for v in vendors
     ]
+    _fill_uncalibrated_series_tokens_per_pct(panels)
     proportions = cost_sanity.evaluate_cost_proportions(
         panels,
         shared_keys=acct_hints["shared_keys"],

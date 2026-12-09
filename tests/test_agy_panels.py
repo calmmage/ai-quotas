@@ -309,3 +309,74 @@ def test_other_login_line_lists_only_the_two_buckets(tmp_path):
     assert "Gemini week 88% left" in other
     assert "Claude+GPT" not in other
     assert "flash" not in other and "sonnet" not in other and "worst" not in other
+
+
+def test_uncalibrated_paid_ultra_panel_inherits_sibling_tokens_per_pct():
+    from ai_quotas.plots.generate import _fill_uncalibrated_series_tokens_per_pct
+
+    panels = [
+        {
+            "vendor": "Gemini · msuorange@gmail.com",
+            "provider": "agy",
+            "configured": True,
+            "subscription": {"provider": "agy", "plan": "Google AI Ultra", "monthly_usd": 202.572},
+            "token_calibration": {"tokens_per_pct": 46_800_000.0, "burn_pct_sampled": 80.0},
+            "series": [
+                {"label": "Gemini week · msuorange@gmail.com", "dim": False, "tokens_per_pct": 46_800_000.0},
+                {"label": "Gemini 5h · msuorange@gmail.com", "dim": True, "tokens_per_pct": None},
+            ],
+        },
+        {
+            "vendor": "Gemini",
+            "provider": "agy",
+            "configured": True,
+            "subscription": {"provider": "agy", "plan": "Google AI Ultra", "monthly_usd": 202.572},
+            "token_calibration": None,
+            "series": [
+                {"label": "Gemini week", "dim": False, "tokens_per_pct": None},
+                {"label": "Gemini 5h", "dim": True, "tokens_per_pct": None},
+            ],
+        },
+        {
+            "vendor": "Gemini · me@petrlavrov.com",
+            "provider": "agy",
+            "configured": True,
+            "subscription": {"provider": "agy", "plan": "Antigravity Starter Quota", "monthly_usd": 0.0},
+            "token_calibration": None,
+            "series": [
+                {"label": "Gemini week · me@petrlavrov.com", "dim": False, "tokens_per_pct": None},
+                {"label": "Gemini 5h · me@petrlavrov.com", "dim": True, "tokens_per_pct": None},
+            ],
+        },
+    ]
+    _fill_uncalibrated_series_tokens_per_pct(panels)
+
+    main_panel = panels[1]
+    assert main_panel["token_calibration"] is None
+    assert main_panel["series"][0]["tokens_per_pct"] == 46_800_000.0
+    assert main_panel["series"][0]["tokens_per_pct_estimated"] is True
+    assert main_panel["series"][1]["tokens_per_pct"] is None
+    assert panels[2]["series"][0]["tokens_per_pct"] is None
+
+    scaled_panels = [
+        {
+            "vendor": "Gemini · pro@example.com",
+            "provider": "agy",
+            "configured": True,
+            "subscription": {"provider": "agy", "plan": "Google AI Pro", "monthly_usd": 16.88},
+            "token_calibration": {"tokens_per_pct": 2_340_000.0, "burn_pct_sampled": 30.0},
+            "series": [{"label": "Gemini week · pro@example.com", "dim": False, "tokens_per_pct": 2_340_000.0}],
+        },
+        {
+            "vendor": "Gemini",
+            "provider": "agy",
+            "configured": True,
+            "subscription": {"provider": "agy", "plan": "Google AI Ultra", "monthly_usd": 202.572},
+            "token_calibration": None,
+            "series": [{"label": "Gemini week", "dim": False, "tokens_per_pct": None}],
+        },
+    ]
+    _fill_uncalibrated_series_tokens_per_pct(scaled_panels)
+    assert scaled_panels[1]["series"][0]["tokens_per_pct"] == 46_800_000.0
+    assert scaled_panels[1]["series"][0]["tokens_per_pct_estimated"] is True
+    assert scaled_panels[1]["token_calibration"] is None

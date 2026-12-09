@@ -235,3 +235,50 @@ def test_extra_bonus_refill_offsets_underutilisation():
     events = underutilised_events([paid, bonus], [], "Codex", "Codex week")
     assert [e["usd"] for e in events] == [20, -8]
     assert sum(e["usd"] for e in events) == 12
+
+
+def test_agy_ultra_20x_and_pro_1x_multipliers():
+    from ai_quotas import cost_sanity
+
+    assert subscriptions._plan_multiplier("agy", "Google AI Ultra") == 20
+    assert subscriptions._plan_multiplier("agy", "Google AI Ultra 30 TB") == 20
+    assert subscriptions._plan_multiplier("agy", "Google AI Ultra 20 TB") is None
+    assert subscriptions._plan_multiplier("agy", "Google AI Pro") == 1
+    assert subscriptions._plan_multiplier("gemini", "Google AI Ultra") == 20
+
+    panels = [
+        {
+            "provider": "agy",
+            "vendor": "Gemini · pro@example.com",
+            "title": "Gemini Pro",
+            "account": "pro@example.com",
+            "account_label": "pro",
+            "configured": True,
+            "subscription": {"provider": "agy", "plan": "Google AI Pro", "monthly_usd": 16.88},
+            "token_calibration": {
+                "tokens_per_pct": 2_340_000.0,
+                "flagship_tokens_per_pct": 2_340_000.0,
+                "flagship_unit": "tok",
+                "api_usd_per_pct": 2.0,
+                "burn_pct_sampled": 30.0,
+            },
+        },
+        {
+            "provider": "agy",
+            "vendor": "Gemini",
+            "title": "Gemini Ultra",
+            "account": "ultra@example.com",
+            "account_label": "main",
+            "configured": True,
+            "subscription": {"provider": "agy", "plan": "Google AI Ultra", "monthly_usd": 202.572},
+            "token_calibration": {
+                "tokens_per_pct": 46_800_000.0,
+                "flagship_tokens_per_pct": 46_800_000.0,
+                "flagship_unit": "tok",
+                "api_usd_per_pct": 40.0,
+                "burn_pct_sampled": 30.0,
+            },
+        },
+    ]
+    result = cost_sanity.evaluate_cost_proportions(panels)
+    assert [a for a in result["alerts"] if a.get("kind") == "proportion_mismatch"] == []

@@ -589,3 +589,31 @@ def test_samples_path_override_used_by_prepare(tmp_path, monkeypatch):
     assert len(df) > 0
     # path resolution itself
     assert samples_path(fixture) == fixture.expanduser()
+
+
+def test_calibrate_panel_tokens_trims_pre_upgrade_samples_on_tier_start_day():
+    from datetime import date, datetime, timezone
+    import pandas as pd
+    from ai_quotas.plots.prep import calibrate_panel_tokens
+
+    tz = timezone.utc
+    rows = [
+        {"vendor": "Gemini · petr.b.lavrov@gmail.com", "series": "Gemini Pro (week)",
+         "ts_local": pd.Timestamp(datetime(2026, 12, 9, 0, 30, tzinfo=tz)), "remaining_percent": 40.0, "plan": "Google AI Pro"},
+        {"vendor": "Gemini · petr.b.lavrov@gmail.com", "series": "Gemini Pro (week)",
+         "ts_local": pd.Timestamp(datetime(2026, 12, 9, 2, 0, tzinfo=tz)), "remaining_percent": 20.0, "plan": "Google AI Pro"},
+        {"vendor": "Gemini · petr.b.lavrov@gmail.com", "series": "Gemini Pro (week)",
+         "ts_local": pd.Timestamp(datetime(2026, 12, 9, 3, 30, tzinfo=tz)), "remaining_percent": 99.5, "plan": "Google AI Ultra"},
+    ]
+    df = pd.DataFrame(rows)
+    spend = [{
+        "provider": "agy",
+        "account": "petr.b.lavrov@gmail.com",
+        "ts": "2026-12-09T01:00:00+00:00",
+        "total_tokens": 10_000_000,
+    }]
+    cal = calibrate_panel_tokens(
+        df, [], spend, "Gemini · petr.b.lavrov@gmail.com", "Gemini Pro (week)",
+        tier_start=date(2026, 12, 9), group_epoch_plans=True,
+    )
+    assert cal is None

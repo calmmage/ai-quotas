@@ -282,6 +282,10 @@ _TOKEN_WINDOW_BANDS: dict[str, list[tuple[float, float | None, str, float, str]]
         (40_000_000.0, 160_000_000.0, "pro_5x", 100.0, "ChatGPT Pro 5x"),
         (160_000_000.0, None, "pro_20x", 200.0, "ChatGPT Pro 20x"),
     ],
+    "agy": [
+        (0.0, 800_000_000.0, "google_ai_pro", 20.0, "Antigravity Pro"),
+        (800_000_000.0, None, "google_ai_ultra", 249.99, "Antigravity Ultra"),
+    ],
 }
 
 _MULTIPLIER_PRICE = {
@@ -291,6 +295,10 @@ _MULTIPLIER_PRICE = {
     ("codex", 1): (20.0, "ChatGPT Plus", "plus"),
     ("codex", 5): (100.0, "ChatGPT Pro 5x", "pro_5x"),
     ("codex", 20): (200.0, "ChatGPT Pro 20x", "pro_20x"),
+    ("agy", 1): (20.0, "Antigravity Pro", "google_ai_pro"),
+    ("agy", 20): (249.99, "Antigravity Ultra", "google_ai_ultra"),
+    ("gemini", 1): (20.0, "Antigravity Pro", "google_ai_pro"),
+    ("gemini", 20): (249.99, "Antigravity Ultra", "google_ai_ultra"),
 }
 
 
@@ -304,6 +312,11 @@ def _plan_multiplier(provider: str, plan: str | None) -> int | None:
         return 1
     if provider == "codex" and key == "plus":
         return 1
+    if provider in ("agy", "gemini"):
+        if "ultra" in key and "20_tb" not in key:
+            return 20
+        if key in ("google_ai_pro", "gemini_pro", "gemini_advanced", "pro") or "google_ai_pro" in key:
+            return 1
     return None
 
 

@@ -2198,11 +2198,22 @@ def calibrate_panel_tokens(
         if epoch_dt > cutoff:
             cutoff = epoch_dt
     g = g[g["ts_local"] >= cutoff]
-    if not group_epoch_plans and "plan" in g.columns:
+    if "plan" in g.columns:
         plans = g["plan"].dropna()
         if not plans.empty:
             current_plan = plans.iloc[-1]
-            g = g[(g["plan"] == current_plan) | g["plan"].isna()]
+            if not group_epoch_plans:
+                g = g[(g["plan"] == current_plan) | g["plan"].isna()]
+            elif tier_start is not None:
+                on_start_day = g["ts_local"].dt.date == tier_start
+                first_new = g[on_start_day & (g["plan"] == current_plan)]
+                if not first_new.empty:
+                    t_new = first_new["ts_local"].iloc[0]
+                    prev_other = g[
+                        on_start_day & (g["ts_local"] < t_new) & g["plan"].notna() & (g["plan"] != current_plan)
+                    ]
+                    if not prev_other.empty:
+                        g = g[g["ts_local"] >= t_new]
     segs = _burn_segments(g, resets, vendor, series)
     if not segs:
         return None
