@@ -19,6 +19,96 @@ function metaChanged(prev, meta) {
 function shellOutdated(shellVersion, data) {
   return !!(shellVersion && data && data.shell_version && data.shell_version !== shellVersion);
 }
+function quotaCanUseGzip(url) {
+  return typeof location !== 'undefined' && typeof DecompressionStream === 'function'
+    && typeof Response === 'function' && /\.json$/i.test(String(url || ''));
+}
+
+async function quotaFetchJson(fetchImpl, url, signal) {
+  const response = await fetchImpl(url, { cache: 'no-cache', signal });
+  if (response.status === 404) return { __missing: true };
+  if (!response.ok) throw new Error(url + ' ' + response.status);
+  return response.json();
+}
+
+async function quotaFetchData(fetchImpl, url, initial, signal) {
+  if (quotaCanUseGzip(url)) {
+    const options = initial ? { mode: 'cors', credentials: 'same-origin' } : { cache: 'no-cache' };
+    try {
+      const response = await fetchImpl(url + '.gz', { ...options, signal });
+      if (response.ok && response.body) {
+        return await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).json();
+      }
+    } catch (_) { /* Older static mirrors may only have the JSON file. */ }
+  }
+  return quotaFetchJson(fetchImpl, url, signal);
+}
+
+// Called in the head so the requested view's data can travel with the shell.
+function prepareQuotaEntry(dataUrl, snapshotUrl, libraryUrl) {
+  const subscriptions = location.hash === '#subscriptions';
+  let library;
+  function loadLibrary() {
+    return library ||= new Promise(resolve => {
+      const script = document.createElement('script');
+      script.src = libraryUrl;
+      script.onload = script.onerror = resolve;
+      document.head.append(script);
+    });
+  }
+  if (!subscriptions) {
+    if (quotaCanUseGzip(dataUrl)) {
+      const preload = document.createElement('link');
+      preload.rel = 'preload';
+      preload.as = 'fetch';
+      preload.crossOrigin = 'anonymous';
+      preload.href = dataUrl + '.gz';
+      document.head.append(preload);
+    }
+    loadLibrary();
+  }
+  const timeout = typeof AbortSignal !== 'undefined' && AbortSignal.timeout?.(2000);
+  const snapshot = subscriptions
+    ? quotaFetchData(fetch, snapshotUrl, true, timeout || undefined).catch(() => null)
+    : null;
+  return { snapshot, loadLibrary };
+}
+
+async function showQuotaEntry(snapshot, shellVersion) {
+  const data = await snapshot;
+  if (location.hash !== '#subscriptions' || data?.shell_version !== shellVersion
+      || !data.sanity_check?.timeline || !data.sanity_check.billing
+      || !data.sanity_check.proportions || !Array.isArray(data.panels)) return;
+  if (document.readyState === 'loading') {
+    await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, { once: true }));
+  }
+  if (location.hash !== '#subscriptions') return;
+  quotaNavigationLoadSubscriptions(data);
+  // Give the populated timeline a frame before starting the chart download.
+  if (!document.hidden) {
+    await new Promise(resolve => {
+      const timeout = setTimeout(resolve, 100);
+      requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timeout); resolve(); }));
+    });
+  }
+}
+
+function startQuotaDashboard(entry, opts) {
+  const poller = createLivePoller({
+    ...opts,
+    onData: data => entry.loadLibrary().then(() => opts.onData(data)),
+  });
+  const history = showQuotaEntry(entry.snapshot, opts.shellVersion).catch(() => {}).then(() => {
+    entry.loadLibrary();
+    return poller.start();
+  });
+  window.quotaHistoryReady = history.catch(opts.onError);
+  window.quotaRefresh = () => window.quotaHistoryReady.then(() => poller.refresh());
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) window.quotaHistoryReady.then(() => poller.wake());
+  });
+}
+
 function createLivePoller(opts) {
   // opts: fetchImpl, metaUrl, dataUrl, shellVersion, onData(data, {initial}),
   //       onOutdated(), isBusy() (dialog open), hidden() (tab in background),
@@ -33,13 +123,6 @@ function createLivePoller(opts) {
   var fastMs = opts.fastRefreshMs || 4000;
   var fastNext = false;
 
-  function getJson(url) {
-    return fetchImpl(url, { cache: 'no-cache' }).then(function (r) {
-      if (r.status === 404) return { __missing: true };
-      if (!r.ok) throw new Error(url + ' ' + r.status);
-      return r.json();
-    });
-  }
   function sendPing() {
     if (pingDisabled || (opts.hidden && opts.hidden())) return Promise.resolve(null);
     return fetchImpl(opts.pingUrl, { cache: 'no-store' }).then(function (r) {
@@ -55,28 +138,16 @@ function createLivePoller(opts) {
       return p;
     }).catch(function () { return null; });
   }
-  function canUseGz(url) {
-    if (typeof location === 'undefined' || typeof DecompressionStream !== 'function' || typeof Response !== 'function') return false;
-    return /\.json$/i.test(String(url || ''));
-  }
-  function getDataJson(url, initial) {
-    if (!canUseGz(url)) return getJson(url);
-    var reqOpts = initial ? { mode: 'cors', credentials: 'same-origin' } : { cache: 'no-cache' };
-    return fetchImpl(url + '.gz', reqOpts).then(function (r) {
-      if (!r.ok || !r.body) return getJson(url);
-      return new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).json();
-    }).catch(function () { return getJson(url); });
-  }
   function loadData(initial) {
-    return getDataJson(opts.dataUrl, initial).then(function (d) {
+    return quotaFetchData(fetchImpl, opts.dataUrl, initial).then(async function (d) {
       if (d.__missing) throw new Error(opts.dataUrl + ' missing');
       if (shellOutdated(opts.shellVersion, d)) outdated = true;
-      opts.onData(d, { initial: initial });
+      await opts.onData(d, { initial: initial });
       return d;
     });
   }
   function readMeta() {
-    return getJson(opts.metaUrl).then(function (m) {
+    return quotaFetchJson(fetchImpl, opts.metaUrl).then(function (m) {
       if (m.__missing) { stopped = true; return null; }
       delay = pollDelayMs(m, delay);
       return m;
@@ -103,10 +174,9 @@ function createLivePoller(opts) {
     }).then(function (m) {
       if (!m) return;
       changed = metaChanged(seen, m);
-      seen = m.generated_at || seen;
       if (changed) {
         fastNext = false;
-        return loadData(false);
+        return loadData(false).then(function () { seen = m.generated_at; });
       }
     }).catch(function () {}).then(function () {
       maybeReload();
@@ -120,7 +190,14 @@ function createLivePoller(opts) {
     var ping = sendPing();
     var meta = readMeta().then(function (m) { if (m) seen = m.generated_at || null; }).catch(function () {});
     var data = loadData(true);
-    return Promise.all([ping, meta, data]).then(function (r) { maybeReload(); schedule(); return r[2]; });
+    return Promise.allSettled([ping, meta, data]).then(function (r) {
+      if (r[2].status === 'rejected') {
+        seen = null;
+        throw r[2].reason;
+      }
+      maybeReload();
+      return r[2].value;
+    }).finally(schedule);
   }
   function refresh() {
     return loadData(false).then(function (d) { maybeReload(); return d; });

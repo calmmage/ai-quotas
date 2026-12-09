@@ -126,6 +126,7 @@ SUBSCRIPTIONS_TAB_CSS = _static("subscriptions_tab.css")
 # browser keeps them (and the local chart libraries) cached and only re-fetches
 # this data file, which both engines share.
 PANELS_NAME = "panels.json"
+SUBSCRIPTION_SNAPSHOT_NAME = "subscription-snapshot.json"
 _SHELL_SOURCES = (
     "plotly.html", "uplot.html", "time_axis.js", "theme.js",
     "panel_header.js", "panel_header.css", "live_refresh.js",
@@ -176,6 +177,7 @@ def _shell_mapping() -> dict[str, str]:
     return {
         "__VENDORS__": json.dumps(list(VENDORS)),
         "__PANELS_NAME__": PANELS_NAME,
+        "__SUBSCRIPTION_SNAPSHOT_NAME__": SUBSCRIPTION_SNAPSHOT_NAME,
         "__SHELL_VERSION__": SHELL_VERSION,
         "__BURN_W__": str(BURN_TICK_WIDTH),
         "__BURN_A__": str(BURN_TICK_ALPHA),
@@ -1091,6 +1093,22 @@ def _attach_panel_sanity_alerts(panels: list[dict], alerts: list[dict]) -> None:
         panel["sanity_alerts"] = matched
 
 
+def write_subscription_snapshot(out_root: Path, payload: dict) -> None:
+    """Publish the same subscription controls and data without the chart series."""
+    panel_fields = ("vendor", "provider", "account", "account_alias", "source", "subscription")
+    snapshot = {
+        "shell_version": payload["shell_version"],
+        "release_commit": payload["release_commit"],
+        "written_at": payload["written_at"],
+        "sanity_check": payload["sanity_check"],
+        "panels": [
+            {key: panel[key] for key in panel_fields if key in panel}
+            for panel in payload["panels"]
+        ],
+    }
+    _write_cached(out_root / SUBSCRIPTION_SNAPSHOT_NAME, json.dumps(snapshot, separators=(",", ":")))
+
+
 def write_panels(
     df,
     resets,
@@ -1152,6 +1170,7 @@ def write_panels(
     }
     path = out_root / PANELS_NAME
     _write_cached(path, json.dumps(payload, separators=(",", ":")))
+    write_subscription_snapshot(out_root, payload)
     return path
 
 

@@ -13,6 +13,7 @@ Interactive multi-vendor dashboards for subscription quota **% remaining** over 
 | uPlot | `<data_dir>/plots/10_uplot/index.html` | Night / dark canvas, fast (kept as backup) |
 | Index | `<data_dir>/plots/00_INDEX.html` | Money table + reset list + links. Linked from the plot header |
 | Data | `<data_dir>/plots/panels.json` (+ `.gz`) | The series both engine pages fetch and redraw in place. The pages themselves are static shells |
+| Subscription snapshot | `<data_dir>/plots/subscription-snapshot.json` (+ `.gz`) | Timeline, billing comparisons and editor context from the same generation as the chart data |
 
 Each page shows every catalog vendor. Configured vendors (those with samples) get a remaining-% plot. Unconfigured vendors get a setup card with **Set it up** instead of empty axes. Catalog: Claude, Codex, Grok, Gemini, OpenRouter, Muse, plus Orca-tracked extras (Kimi, MiniMax, OpenCode, Antigravity). Grok Bot is not a panel: its pool is the Grok quota. Gemini still uses `AI_QUOTAS_EXTRA_ADAPTERS` for its native adapter. The Gemini row draws Gemini week/5h (and Argon when reported) and receives 100% of its Google plan; Antigravity's Claude+GPT bucket is excluded. Orca's duplicate Antigravity card is omitted while any agy sample is ok. A $0 Antigravity line is not printed when that row has no events. Muse Code is sampled from the `muse` CLI (`muse serve` MSP `usage/read`), not Orca.
 
@@ -50,6 +51,7 @@ Page **source** ships in the wheel: `ai_quotas/plots/static/` (`plotly.html`, `u
 
 ## Loading and refresh
 
+- A direct `#subscriptions` visit paints the subscription snapshot before requesting the chart library and history. If the snapshot is unavailable or was generated for another shell version, the full data renders the tab.
 - First paint is the header. Charts fill in when the library and `panels.json` have arrived; only configured vendors get a panel. Zero configured vendors → empty state. Panels fade in once.
 - The dash serves everything `Cache-Control: no-cache` with `Last-Modified`: repeat visits revalidate and get `304` until a regeneration; the API is `no-store`. Clients that accept gzip get the `.gz` sibling written next to each shell and `panels.json` (≈ 40 KB instead of ≈ 290 KB).
 - Open pages poll `meta.json` (200 bytes) every `poll_interval_s` and, when `generated_at` changes, fetch `panels.json` and redraw **in place**: uPlot `setData`, `Plotly.react`. Nothing reloads, so there is no flicker on a tick. Changed numbers in the panel header dip briefly; the header dot pulses. Under `prefers-reduced-motion` all motion is off.

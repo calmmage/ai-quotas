@@ -1,5 +1,6 @@
 // One navigation surface; quota charts stay mounted when another tab is open.
 let quotaNavData=null,quotaNavTracking=null,quotaNavToken=null,quotaNavScope='all';
+let quotaSubscriptionSnapshot = null, renderedSubscriptionCheck = null;
 const quotaNavTabs=[['quotas','Quotas'],['subscriptions','Subscriptions'],['usage','Service usage'],['api','API balances'],['credits','Credits to claim'],['keys','API keys']];
 const quotaApiProviders={claude:['Claude','https://platform.claude.com/settings/keys','https://platform.claude.com/settings/billing'],codex:['OpenAI','https://platform.openai.com/api-keys','https://platform.openai.com/settings/organization/billing/overview'],agy:['Google','https://aistudio.google.com/api-keys','https://console.cloud.google.com/billing'],grok:['xAI','https://console.x.ai/','https://console.x.ai/'],openrouter:['OpenRouter','https://openrouter.ai/settings/keys','https://openrouter.ai/settings/credits']};
 const quotaLocalHosts=['localhost','127.0.0.1','[::1]','home','quotas','simple'];
@@ -14,8 +15,14 @@ function quotaApiInfo(provider){return quotaApiProviders[provider]||[provider,nu
 function quotaApiSettings(){return quotaNavData?.panels?.find(p=>p.subscription?.settings_url)?.subscription.settings_url||null}
 function quotaApiHere(){const url=quotaApiSettings();return quotaLocalHosts.includes(location.hostname)||(url&&new URL(url,location.href).origin===location.origin)}
 function quotaApiRows(){return (quotaNavTracking?.accounts||[]).filter(a=>quotaNavScope==='all'||a.account===quotaNavScope)}
+function quotaNavigationLoadSubscriptions(data) {
+ quotaSubscriptionSnapshot = data;
+ if (typeof quotaSanityUpdate === 'function') quotaSanityUpdate(data);
+ if (document.body.dataset.quotaTab === 'subscriptions') quotaNavigationRender();
+}
 function quotaNavigationUpdate(data){
  quotaNavData=data;
+ quotaSubscriptionSnapshot=null;
  if(data.api_tracking&&(!quotaNavTracking||Date.parse(data.api_tracking.updated_at||'1970-01-01')>=Date.parse(quotaNavTracking.updated_at||'1970-01-01')))quotaNavTracking=data.api_tracking;
  if(document.querySelector('.quota-api-page')){
   renderHomeWidgets();
@@ -30,7 +37,7 @@ function quotaNavigationSelect(tab){
  document.querySelectorAll('[data-quota-nav]').forEach(b=>{if(b.dataset.quotaNav===tab)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
  const page=document.querySelector('.quota-api-page');if(page)page.hidden=tab==='quotas';
  if(location.hash.slice(1)!==tab)history.replaceState(null,'','#'+tab);
- if(typeof quotaSanityUpdate==='function'&&quotaNavData)quotaSanityUpdate(quotaNavData);
+ if(typeof quotaSanityUpdate==='function')quotaSanityUpdate(quotaNavData || quotaSubscriptionSnapshot);
  if(tab==='quotas'){renderHomeWidgets();if(window._quotaRawData&&typeof setCols==='function')setCols(null,false)}
  else {quotaNavigationRender();if(quotaApiHere())quotaApiRefresh()}
 }
@@ -385,7 +392,15 @@ function renderServiceUsage(host,readings){
 }
 function quotaNavigationRender(){
  const host=document.querySelector('.quota-api-page'),tab=document.body.dataset.quotaTab;if(!host||tab==='quotas')return;
- if(tab==='subscriptions'&&typeof renderSubscriptionsTab==='function'){renderSubscriptionsTab(host,quotaNavData||{});return}
+ if (tab === 'subscriptions' && typeof renderSubscriptionsTab === 'function') {
+  const data = quotaNavData || quotaSubscriptionSnapshot || {};
+  const check = JSON.stringify(data.sanity_check || null);
+  if (check !== renderedSubscriptionCheck || !host.querySelector('.qsub-root')) {
+   renderSubscriptionsTab(host, data);
+   renderedSubscriptionCheck = check;
+  }
+  return;
+ }
  if(tab==='usage'){renderServiceUsage(host,quotaNavData?.service_usage||{});return}
  const title=quotaNavTabs.find(t=>t[0]===tab)?.[1]||'API balances';
  const all=quotaNavTracking?.accounts||[],rows=quotaApiRows();

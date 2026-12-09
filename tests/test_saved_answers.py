@@ -106,35 +106,64 @@ const status = {textContent:'',append(){}};
 const save = {disabled:true};
 const form = {dataset:{},elements:{namedItem:k=>fields[k]},addEventListener(){},
   reportValidity:()=>true,querySelector:()=>save};
-const dialog = {querySelector:s=>s==='form'?form:s==='.subscription-status'?status:
-  s==='.subscription-cancel'?{}:{textContent:''}, addEventListener(){},showModal(){},close(){},remove(){}};
-globalThis.document = {createElement:()=>dialog,body:{append(){}}};
+const dialog = {
+  open:false,
+  querySelector:s=>s==='form'?form:s==='.subscription-status'?status:
+    s==='.subscription-cancel'?{}:{textContent:''},
+  addEventListener(){},showModal(){this.open=true},close(){this.open=false},remove(){},
+};
+const live = {
+  lastElementChild:{textContent:''},
+  classList:{toggle(name,on){if(name==='error') this.error=on}},
+};
+globalThis.document = {createElement:()=>dialog,getElementById:()=>live,body:{append(){}}};
 globalThis.location = {href:'https://fixture.test/03_plotly/index.html'};
-globalThis.window = {quotaRefresh:async()=>{throw Error('Chart refresh unavailable')}};
+const redraws = [];
+globalThis.window = {quotaRefresh:()=>new Promise((_, reject)=>redraws.push(reject))};
 globalThis.setTimeout = fn => {fn();return 1};
 let config = null, revision = 0, posts = [];
 const initial = {plan:'ultra',monthly_usd:300,regular_allocations:4,included_resets:0,window_hours:168};
+const panel = {vendor:'Grok',subscription:{provider:'grok',...initial}};
 globalThis.fetch = async (url,opts={})=>{
   if (String(url).endsWith('meta.json')) return {json:async()=>({generated_at:String(revision)})};
-  if (opts.method !== 'POST') return {ok:true,json:async()=>({token:'fixture',writable:true,config:{grok:config},providers:{grok:initial}})};
+  if (opts.method !== 'POST') {
+    const view = {plan:'standard',by_plan:{ultra:{...initial,...config,entry:config}}};
+    return {ok:true,json:async()=>({token:'fixture',writable:true,providers:{grok:view}})};
+  }
   const p=JSON.parse(opts.body);posts.push(p);
-  if (JSON.stringify(p.expected)!==JSON.stringify(config)) return {ok:false,json:async()=>({error:'stale conflict'})};
+  if (p.plan!==initial.plan || JSON.stringify(p.expected)!==JSON.stringify(config)) {
+    return {ok:false,json:async()=>({error:'stale conflict'})};
+  }
   config=Object.fromEntries(['plan','monthly_usd','regular_allocations','included_resets'].map(k=>[k,p[k]]));
-  revision++; return {ok:true,json:async()=>({saved:true,config})};
+  revision++;
+  return {ok:true,json:async()=>({saved:true,config,applied:{monthly_usd:config.monthly_usd}})};
+};
+const flush = () => new Promise(resolve=>setImmediate(resolve));
+const settleFailedRedraw = async () => {
+  await flush();
+  redraws.shift()(Error('Chart refresh unavailable'));
+  await flush();
 };
 (async()=>{
-  await openSubscriptionSettings({vendor:'Grok',subscription:{provider:'grok',...initial}});
+  await openSubscriptionSettings(panel);
   fields.monthly_usd.value='350';
   await form.onsubmit({preventDefault(){}});
-  const first={text:status.textContent,disabled:save.disabled,config:{...config}};
+  const immediate={closed:!dialog.open,pending:window.quotaSettingsPending,text:live.lastElementChild.textContent};
+  await settleFailedRedraw();
+  const failure={text:live.lastElementChild.textContent,error:live.classList.error,pending:window.quotaSettingsPending};
+  const firstConfig=config;
+  await openSubscriptionSettings(panel);
+  const reopened={price:Number(fields.monthly_usd.value),enabled:!save.disabled};
   fields.monthly_usd.value='360';
   await form.onsubmit({preventDefault(){}});
-  console.log(JSON.stringify({first,text:status.textContent,posts,config}));
+  await settleFailedRedraw();
+  console.log(JSON.stringify({immediate,failure,firstConfig,reopened,posts,config,closed:!dialog.open}));
 })().catch(e=>{console.error(e);process.exit(1)});
 """)
-    assert result["first"]["text"].startswith("Saved. Plots could not refresh")
-    assert not result["first"]["disabled"]
-    assert result["first"]["config"]["monthly_usd"] == 350
-    assert result["posts"][1]["expected"] == result["first"]["config"]
+    assert result["immediate"] == {"closed": True, "pending": True, "text": "Grok $350 saved · redrawing…"}
+    assert result["failure"] == {"text": "Grok price saved · reload to see it", "error": True, "pending": False}
+    assert result["firstConfig"]["monthly_usd"] == 350
+    assert result["reopened"] == {"price": 350, "enabled": True}
+    assert result["posts"][1]["expected"] == result["firstConfig"]
     assert result["config"]["monthly_usd"] == 360
-    assert result["text"].startswith("Saved.")
+    assert result["closed"]
