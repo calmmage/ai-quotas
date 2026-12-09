@@ -10,8 +10,11 @@ __VIEW_MODE_JS__
      plotly-basic (scatter/bar/pie, ~1 MB) is enough for line traces + shapes; the
      full bundle is 4.5 MB. -->
 <link rel="icon" href="data:,">
-<link rel="preload" href="../__PANELS_NAME__.gz" as="fetch" crossorigin>
-<script defer src="../vendor/plotly-basic-2.35.2.min.js"></script>
+<script>
+__LIVE_REFRESH_JS__
+const DATA_URL = '../__PANELS_NAME__';
+const QUOTA_ENTRY = prepareQuotaEntry(DATA_URL, '../__SUBSCRIPTION_SNAPSHOT_NAME__', '../vendor/plotly-basic-2.35.2.min.js');
+</script>
 <style>
 :root { --gap: 10px; --pad: 10px;
   --nav-bg:#fff; --nav-border:#e5e5e0; --nav-track:#ecece6;
@@ -158,7 +161,6 @@ __SUBSCRIPTIONS_TAB_CSS__
 <script>
 __THEME_JS__
 __PANEL_HEADER_JS__
-__LIVE_REFRESH_JS__
 __TIME_AXIS_JS__
 __RANGE_NAV_JS__
 __LAYOUT_JS__
@@ -187,7 +189,6 @@ function esc(s) {
 }
 const VENDORS = __VENDORS__;
 const SHELL_VERSION = '__SHELL_VERSION__';
-const DATA_URL = '../__PANELS_NAME__';
 const META_URL = '../meta.json';
 const BURN_W = __BURN_W__;
 const BURN_A = __BURN_A__;
@@ -771,23 +772,15 @@ function boot() {
     clearTimeout(t);
     t = setTimeout(() => setCols(null, false), 100);
   });
-  // Plotly is a deferred script: defined by DOMContentLoaded, after this inline
-  // script has already painted the skeleton.
-  const libReady = new Promise(resolve => {
-    if (document.readyState !== 'loading') resolve();
-    else document.addEventListener('DOMContentLoaded', () => resolve(), { once: true });
-  });
-  const poller = createLivePoller({
+  startQuotaDashboard(QUOTA_ENTRY, {
     fetchImpl: (url, init) => fetch(url, init),
     metaUrl: META_URL, dataUrl: DATA_URL, pingUrl: '../api/ping', shellVersion: SHELL_VERSION,
-    onData: data => { libReady.then(() => render(data)); },
+    onData: render,
+    onError: err => showError(`data unavailable · ${err && err.message || err}`),
     onOutdated: () => location.reload(),
     isBusy: () => !!document.querySelector('dialog[open]') || !!window.quotaSettingsPending,
     hidden: () => document.hidden,
   });
-  window.quotaRefresh = () => poller.refresh();
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) poller.wake(); });
-  poller.start().catch(err => showError(`data unavailable · ${err && err.message || err}`));
 }
 __STACKED_JS__
 __SCALED_JS__

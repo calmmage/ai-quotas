@@ -37,11 +37,13 @@ function qsubShortAction(text) {
   return s.length > 56 ? s.slice(0, 53).trimEnd() + '…' : s;
 }
 
-function qsubJumpToPlot(provider, account) {
+async function qsubJumpToPlot(provider, account) {
   if (typeof quotaNavigationSelect !== 'function') return;
   qsubLog('qsub_jump_plot', `${provider}:${account || ''}`, 'to_quotas');
   quotaNavigationSelect('quotas');
+  await window.quotaHistoryReady;
   requestAnimationFrame(() => {
+    if (document.body.dataset.quotaTab !== 'quotas') return;
     const panels = window._quotaPanels || (quotaNavData && quotaNavData.panels) || [];
     const acct = account ? String(account).toLowerCase() : null;
     const panel = panels.find(p => String(p.provider || '').toLowerCase() === String(provider || '').toLowerCase()
@@ -384,6 +386,7 @@ function renderSubscriptionsTab(host, data) {
     host.innerHTML = '<div class="qsub-root"><div class="qsub-top"><h1>Subscriptions &amp; 1% Value</h1></div><p class="quota-api-notice">Loading subscription timeline…</p></div>';
     return;
   }
+  const openFolds = new Set([...host.querySelectorAll('details[data-fold][open]')].map(det => det.dataset.fold));
   const disc = tl.discrepancies || [];
   const metaLine = `As of ${tl.as_of || ''} · Weekly auto-updated · Epoch-bounded & outlier-filtered`;
   host.innerHTML = `<div class="qsub-root">
@@ -432,11 +435,18 @@ function renderSubscriptionsTab(host, data) {
     };
   });
   host.querySelectorAll('details[data-fold]').forEach(det => {
-    det.addEventListener('toggle', () => {
-      qsubLog('qsub_fold_toggle', det.dataset.fold || '', det.open ? 'open' : 'close');
+    const loadEvents = () => {
       if (det.dataset.fold === 'event-log' && det.open && typeof quotaLoadUiLog === 'function') {
         quotaLoadUiLog(det.querySelector('.qsub-log-box'));
       }
+    };
+    let wasOpen = det.open = openFolds.has(det.dataset.fold);
+    if (wasOpen) loadEvents();
+    det.addEventListener('toggle', () => {
+      if (det.open === wasOpen) return;
+      wasOpen = det.open;
+      qsubLog('qsub_fold_toggle', det.dataset.fold || '', det.open ? 'open' : 'close');
+      loadEvents();
     });
   });
 }

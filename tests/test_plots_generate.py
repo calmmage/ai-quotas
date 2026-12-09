@@ -587,6 +587,7 @@ def test_codex_header_retains_only_the_logins_last_complete_listing():
 
 
 def test_generated_panels_and_shells_include_sanity_check_and_modal(tmp_path: Path, multi_path: Path):
+    import gzip
     import json
     import re
 
@@ -600,8 +601,22 @@ def test_generated_panels_and_shells_include_sanity_check_and_modal(tmp_path: Pa
     assert set(sc) >= {"alerts", "proportions", "billing"}
     assert all("token_calibration" in p and "sanity_alerts" in p for p in payload["panels"])
 
+    snapshot_file = out / "subscription-snapshot.json"
+    snapshot = json.loads(snapshot_file.read_bytes())
+    assert gzip.decompress(snapshot_file.with_suffix(".json.gz").read_bytes()) == snapshot_file.read_bytes()
+    assert snapshot["sanity_check"] == sc
+    assert snapshot["shell_version"] == payload["shell_version"]
+    assert snapshot["written_at"] == payload["written_at"]
+    assert len(snapshot["panels"]) == len(payload["panels"])
+    for summary, panel in zip(snapshot["panels"], payload["panels"], strict=True):
+        assert summary["subscription"] == panel["subscription"]
+        assert summary["source"] == panel["source"]
+        assert summary["vendor"] == panel["vendor"]
+        assert "series" not in summary and "resets" not in summary
+
     for engine in ("10_uplot", "03_plotly"):
         html = (out / engine / "index.html").read_text(encoding="utf-8")
         assert "quotaSanityUpdate" in html
         assert "quotaOpenSanityModal" in html
+        assert "../subscription-snapshot.json" in html
         assert not re.search(r"__[A-Z0-9_]+__", html)
