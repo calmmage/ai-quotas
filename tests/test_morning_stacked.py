@@ -1,4 +1,4 @@
-"""Morning album: one stacked photo per multi-login app, same numbers as the dashboard's stack.
+"""Morning album: one stacked photo per multi-login app, with dashboard parity on shared scales.
 
 Petr, 13 Nov 2026: «update the daily Telegram notifications to send stacked plots
 instead of the single plots».
@@ -50,13 +50,21 @@ def doc(written=NOW):
     return {"written_at": written.isoformat(), "panels": panels}
 
 
-def test_stacks_match_the_shipped_dashboard_stack():
+def test_stacks_match_dashboard_on_shared_scales_and_preserve_google_weights():
     if not shutil.which("node"):
         pytest.skip("node not installed")
     raw = doc()
+    google_panels = [p for p in raw["panels"] if p["provider"] == "agy"]
+    google_panels[0]["google_ai_billing"] = {"monthly_usd": 20}
+    google_panels[2]["google_ai_billing"] = {"monthly_usd": 20}
     source = files("ai_quotas.plots.static").joinpath("stacked.js").read_text()
     script = """
 const raw=JSON.parse(require('fs').readFileSync(0,'utf8'));
+const RealDate=Date;
+globalThis.Date=class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [raw.written_at])); }
+  static now() { return RealDate.parse(raw.written_at); }
+};
 let quotaLayoutRead=()=>null,quotaDisplayTitle=p=>p.title,quotaSeriesLegend=(p,s)=>s,quotaHeader=()=>'',fillPanel=()=>{},updateQuotaHeader=()=>{};
 const quotaLastNumber=ys=>ys.findLast(Number.isFinite),window={addEventListener(){}};
 """ + source + """
@@ -69,13 +77,26 @@ console.log(JSON.stringify(quotaStackedStacks(raw).map(p=>({provider:p.provider,
     js = {p["provider"]: p for p in json.loads(result.stdout)}
     py = stacked_plot.build_stacks(raw)
     assert set(py) == set(js) == {"claude", "codex", "agy"}  # one Grok login: not stacked
-    for provider, stack in py.items():
-        want = js[provider]
+    for provider in ("claude", "codex"):
+        stack, want = py[provider], js[provider]
         assert stack["capacity"] == pytest.approx(want["capacity"])
         assert stack["observed_total"] == pytest.approx(want["observed_total"])
         assert (stack["stale"], stack["assumed"]) == (want["stale"], want["assumed"])
         assert [[a["label"], pytest.approx(a["weight"]), "assumed" if a["assumed"] else "price", a["stale"], a["color"]]
                 for a in stack["layers"]] == want["layers"]
+
+    # The dashboard's Google billing view uses a $200 Claude reference.
+    # The morning report still compares the remaining quota of current logins.
+    google = js["agy"]
+    assert (google["capacity"], google["stale"], google["assumed"]) == (1, 1, 0)
+    assert google["observed_total"] == pytest.approx(0.06)
+    assert [layer[1:4] for layer in google["layers"]] == [
+        [0.1, "billing", False], [0, "unknown", False], [0.1, "billing", True],
+    ]
+    morning_google = py["agy"]
+    assert morning_google["capacity"] == pytest.approx(0.6)
+    assert morning_google["observed_total"] == pytest.approx(0.24)
+    assert [a["assumed"] for a in morning_google["layers"]] == [False, True, False]
 
 
 def test_weights_follow_prices_and_unknown_is_assumed():
