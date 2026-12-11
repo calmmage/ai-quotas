@@ -57,7 +57,7 @@ function availabilityGroup(accounts, mini) {
       const tip = a.bars.map(b => availabilityTipText(b, a)).join(' | ');
       const ink = availabilityColors[a.provider] || '#888';
       return '<div class="availability-account"><button type="button" class="availability-well" style="--card-ink:' + ink +
-        '" data-account="' + quotaEscape(a.name) + '" data-vendor="' + quotaEscape(a.vendor) + '" data-small="' + (a.big ? '0' : '1') +
+        '" data-account="' + quotaEscape(a.name) + '" data-vendor="' + quotaEscape(a.vendor) + '" data-provider="' + quotaEscape(a.provider) + '" data-small="' + (a.big ? '0' : '1') +
         '" data-tip="' + quotaEscape(tip) + '" aria-label="' + quotaEscape(tip) + '">' +
         a.bars.map(b => availabilityBar(b, a, peak, mini)).join('') + '</button><div class="availability-name">' +
         quotaEscape(a.name) + '</div></div>';
@@ -126,6 +126,7 @@ function wireAvailabilityInteractions(section) {
     const panels = [...document.querySelectorAll('#grid > .panel:not(.availability-panel)')];
     let target = panels.find(p => p.dataset.vendor === vendor);
     if (!target && isSmall) target = panels.find(p => p.dataset.vendor === 'Small plans');
+    if (!target && well.dataset.provider) target = panels.find(p => p.dataset.stacked === well.dataset.provider);
     if (target) {
       target.scrollIntoView({behavior: 'smooth', block: 'center'});
       target.classList.remove('availability-jump-glow');
@@ -154,7 +155,7 @@ function renderAvailability(grid, panels) {
       '<div popover="auto" class="quota-popover quota-info" id="availability-info" role="region" aria-label="Weekly availability information">' +
       '<p><strong>Bar height</strong> = estimated tokens left · <strong>%</strong> = weekly quota · <strong>&gt;$40/mo</strong> = big squares (Claude split Opus | Fable).</p>' +
       '<p class="availability-quote">“Just a square grid of remaining availablitity on all BIG accounts (and one simple mini-barplot for the small ones) · For fable &amp; opus split have both as half · bar height = remaining quota, in abs values + % digit” — Petr, 8 Dec 2026 (Codex 01a25391)</p>' +
-      '</div></h2></div><div class="availability-body"></div>';
+      '</div></h2></div><div class="availability-body"><div class="availability-inner"></div></div>';
     grid.prepend(section);
     if (typeof bindQuotaPopovers === 'function') bindQuotaPopovers(section.querySelector('.phead'));
     wireAvailabilityInteractions(section);
@@ -162,7 +163,7 @@ function renderAvailability(grid, panels) {
   const big = accounts.filter(a => a.big), small = accounts.filter(a => !a.big);
   const html = availabilityGroup(big, false) + (small.length ? '<h3>Small accounts</h3>' + availabilityGroup(small, true) : '');
   if (section._html !== html) {
-    section.querySelector('.availability-body').innerHTML = html;
+    section.querySelector('.availability-inner').innerHTML = html;
     section._html = html;
   }
 }

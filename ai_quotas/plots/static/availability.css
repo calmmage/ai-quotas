@@ -1,4 +1,23 @@
 .availability-body { padding:6px 12px 12px; font-variant-numeric:tabular-nums; overflow:auto; }
+html:not([data-view=phone]) .availability-panel .availability-body {
+  position:relative; flex:1 1 0; min-height:var(--chart-min, 300px); padding:0; overflow:hidden;
+}
+html:not([data-view=phone]) .availability-inner {
+  position:absolute; inset:0; padding:5px 12px 10px;
+  display:flex; flex-direction:column; overflow-y:auto;
+}
+html:not([data-view=phone]) .availability-inner > .availability-grid {
+  flex:1 1 0; min-height:0; grid-auto-rows:minmax(0, 1fr); gap:6px 8px;
+}
+html:not([data-view=phone]) .availability-grid .availability-account {
+  min-height:0; display:flex; flex-direction:column;
+}
+html:not([data-view=phone]) .availability-grid .availability-well {
+  aspect-ratio:auto; flex:1 1 0; min-height:44px; max-height:160px;
+}
+html:not([data-view=phone]) .availability-inner h3 { flex:none; margin:6px 0 4px; }
+html:not([data-view=phone]) .availability-inner > .availability-mini { flex:none; }
+html:not([data-view=phone]) .availability-mini .availability-well { height:34px; }
 .availability-grid,.availability-mini { display:grid; gap:8px; }
 .availability-grid { grid-template-columns:repeat(4,minmax(0,1fr)); }
 .availability-account { min-width:0; }

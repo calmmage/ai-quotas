@@ -428,9 +428,11 @@ function quotaNavigationRender(){
  host.querySelector('select').onchange=e=>{quotaNavScope=e.target.value;quotaNavigationRender()};
  host.querySelectorAll('[data-api-edit]').forEach(b=>b.onclick=()=>quotaApiEdit(tab==='api'?'balance':tab==='credits'?'grant':'key',rows[Number(b.dataset.apiEdit)]));
  host.querySelectorAll('[data-api-quota]').forEach(b=>b.onclick=()=>{
-  const a=rows[Number(b.dataset.apiQuota)];if(a.provider==='agy'){quotaLayoutSave('quota-google-account',a.account);if(!quotaStackedShowStacks)render(window._quotaRawData)}
+  const a=rows[Number(b.dataset.apiQuota)];
   quotaNavigationSelect('quotas');requestAnimationFrame(()=>{
-   const panel=window._quotaPanels.find(p=>p.provider===a.provider&&(p.stacked||p.account===a.account||p.source?.account===a.account));
+   const panel=window._quotaPanels.find(p=>
+    (p.provider===a.provider&&(p.stacked||p.account===a.account||p.source?.account===a.account))||
+    (p.small_bundle&&(p.stack_accounts||[]).some(s=>s.provider===a.provider&&s.account===a.account)));
    const section=[...document.querySelectorAll('#grid>.panel')].find(el=>el.dataset.vendor===panel?.vendor||el.dataset.stacked===a.provider);section?.scrollIntoView({block:'start'});
   });
  });

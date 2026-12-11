@@ -33,7 +33,7 @@ function quotaScaleName(p) {
 // One entry per plotted account; the latest panel of an account wins, as in stacks.
 function quotaScaleAccounts(raw) {
   const rows = new Map();
-  (raw || []).filter(p => !p.stacked && isConfiguredPanel(p)).forEach(p => {
+  (raw || []).filter(p => !p.stacked && !p.google_ai_billing?.cancelled && isConfiguredPanel(p)).forEach(p => {
     rows.set(p.provider + '|' + (quotaScaleAccount(p) || p.vendor), {p, plan: quotaScalePlan(p)});
   });
   return [...rows.values()];

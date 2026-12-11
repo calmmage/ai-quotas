@@ -914,7 +914,7 @@ function render(data) {
   data = {...data, panels:quotaScalePanels(quotaStackedPanels(data), data.panels)};
   window._quotaPanels = data.panels;
   const visible = syncVisible(data.panels);
-  range.setBounds(quotaStackedShowStacks ? boundsFromPanels(quotaGooglePanels(window._quotaRawData.panels).filter(isConfiguredPanel)) : boundsFromPanels(visible));
+  range.setBounds(quotaStackedShowStacks ? boundsFromPanels(quotaActivePanels(window._quotaRawData.panels).filter(isConfiguredPanel)) : boundsFromPanels(visible));
   setCutoff(data.cutoff);
   emptyEl.hidden = true;
   const rangeCtl = document.querySelector('.range-controls');

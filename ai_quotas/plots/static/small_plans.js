@@ -10,8 +10,8 @@ function quotaSmallName(p) {
   return (p.vendor || '').split(' · ')[0] + (p.account_alias ? ' ' + p.account_alias : '');
 }
 function quotaSmallPanels(panels) {
-  return panels.filter(p => !p.stacked && p.provider !== 'agy' && isConfiguredPanel(p)
-    && (p.series || []).some(s => s.window === 'week' && !s.observed_cap)
+  return panels.filter(p => !p.stacked && !p.google_ai_billing?.cancelled && isConfiguredPanel(p)
+    && (p.series || []).some(s => s.window === (p.provider === 'agy' ? 'week_gemini_pro' : 'week') && !s.observed_cap)
     && quotaScalePlan(p).usd <= QUOTA_SMALL_MAX_USD);
 }
 function quotaSmallBundle(panels) {

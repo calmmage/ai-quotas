@@ -29,7 +29,9 @@ function quotaSavedOrder() {
 function quotaOrderRank() {
   const saved = quotaSavedOrder();
   const ranks = new Map(saved.map((vendor, i) => [vendor, i]));
-  return vendor => ranks.get(vendor) ?? saved.length;
+  const googleRank = ranks.get('Google');
+  return vendor => ranks.get(vendor)
+    ?? ((vendor === 'Gemini' || vendor.startsWith('Gemini · ')) && googleRank !== undefined ? googleRank : saved.length);
 }
 function quotaPanelOrderVendors(panel) {
   return panel.order_vendors || [panel.vendor];

@@ -1064,11 +1064,12 @@ function quotaWordyLabel(label) {
   return `${quotaEscape(words[0])}<span class="wordy"> ${quotaEscape(words.slice(1).join(' '))}</span>`;
 }
 function quotaHeader(p) {
-  const missingPrice = p.subscription.monthly_usd == null;
+  const shownPrice = typeof quotaStackedPrice === 'function' ? quotaStackedPrice(p) : p.subscription.monthly_usd;
+  const missingPrice = shownPrice == null;
   const provider = quotaEscape(p.subscription.provider);
   const settingsButton = missingPrice
     ? `<button type="button" class="subscription-edit" data-provider="${provider}" aria-label="Set subscription cost" title="Set subscription cost">Set cost</button>`
-    : `<button type="button" class="subscription-edit" data-provider="${provider}" title="Edit subscription cost">$${Number(p.subscription.monthly_usd).toFixed(2)}/mo</button>`;
+    : `<button type="button" class="subscription-edit" data-provider="${provider}" title="Edit subscription cost">$${Number(shownPrice).toFixed(2)}/mo</button>`;
   const title = quotaDisplayTitle(p);
   const baseVendor = (p.vendor || '').split(' · ')[0].trim();
   const accounts = quotaAccountsForVendor(baseVendor);
@@ -1351,6 +1352,9 @@ async function quotaWatchSavedPrice(panel, payload, before, metaUrl) {
 }
 
 async function openSubscriptionSettings(panel) {
+  const agyAccount = (panel.provider === 'agy' || panel.subscription?.provider === 'agy')
+    && (panel.account || panel.source?.account);
+  if (agyAccount && typeof openGoogleBilling === 'function') return openGoogleBilling(agyAccount);
   const sub = panel.subscription;
   const dialog = document.createElement('dialog');
   dialog.className = 'subscription-dialog';

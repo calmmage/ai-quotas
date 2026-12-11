@@ -6,14 +6,13 @@ instead of the single plots».
 import json
 import shutil
 import subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from importlib.resources import files
 
 import pytest
-
 from ai_quotas import morning, stacked_plot
 
-NOW = datetime(2026, 11, 13, 6, 0, tzinfo=timezone.utc)  # 09:00 Moscow
+NOW = datetime(2026, 11, 13, 6, 0, tzinfo=UTC)  # 09:00 Moscow
 T = int(NOW.timestamp())
 
 
@@ -77,26 +76,13 @@ console.log(JSON.stringify(quotaStackedStacks(raw).map(p=>({provider:p.provider,
     js = {p["provider"]: p for p in json.loads(result.stdout)}
     py = stacked_plot.build_stacks(raw)
     assert set(py) == set(js) == {"claude", "codex", "agy"}  # one Grok login: not stacked
-    for provider in ("claude", "codex"):
+    for provider in ("claude", "codex", "agy"):
         stack, want = py[provider], js[provider]
         assert stack["capacity"] == pytest.approx(want["capacity"])
         assert stack["observed_total"] == pytest.approx(want["observed_total"])
         assert (stack["stale"], stack["assumed"]) == (want["stale"], want["assumed"])
         assert [[a["label"], pytest.approx(a["weight"]), "assumed" if a["assumed"] else "price", a["stale"], a["color"]]
                 for a in stack["layers"]] == want["layers"]
-
-    # The dashboard's Google billing view uses a $200 Claude reference.
-    # The morning report still compares the remaining quota of current logins.
-    google = js["agy"]
-    assert (google["capacity"], google["stale"], google["assumed"]) == (1, 1, 0)
-    assert google["observed_total"] == pytest.approx(0.06)
-    assert [layer[1:4] for layer in google["layers"]] == [
-        [0.1, "billing", False], [0, "unknown", False], [0.1, "billing", True],
-    ]
-    morning_google = py["agy"]
-    assert morning_google["capacity"] == pytest.approx(0.6)
-    assert morning_google["observed_total"] == pytest.approx(0.24)
-    assert [a["assumed"] for a in morning_google["layers"]] == [False, True, False]
 
 
 def test_weights_follow_prices_and_unknown_is_assumed():
@@ -114,7 +100,7 @@ def test_weights_follow_prices_and_unknown_is_assumed():
 
 def test_stack_png_draws_and_survives_bad_data():
     stacks = stacked_plot.build_stacks(doc())
-    png = stacked_plot.stack_png(stacks["claude"], now=NOW, tz=timezone.utc)
+    png = stacked_plot.stack_png(stacks["claude"], now=NOW, tz=UTC)
     assert png[:8] == b"\x89PNG\r\n\x1a\n" and len(png) > 2000
     broken = dict(stacks["claude"], layers=[{"obs": "nonsense"}])
     assert stacked_plot.stack_png(broken, now=NOW) is None
@@ -138,12 +124,12 @@ def test_morning_album_sends_stacks_instead_of_per_login_plots(tmp_path, monkeyp
     singles = []
     monkeypatch.setattr(morning, "plot_png", lambda samples, provider, account, **kw: singles.append(provider) or b"\x89PNG single")
     photos, shown = morning._photos([], stacked_plot.build_stacks(stacked_plot.load_panels(panels_file, now=NOW)),
-                                    NOW, timezone.utc)
+                                    NOW, UTC)
     assert shown == ["Claude stack", "Codex stack", "Grok", "Google stack"]
     assert singles == ["grok"] and len(photos) == 4
     # Without fresh dashboard data the report keeps the per-login plots.
     singles.clear()
-    photos, shown = morning._photos([], {}, NOW, timezone.utc)
+    photos, shown = morning._photos([], {}, NOW, UTC)
     assert len(photos) == 8 and singles.count("claude") == 3
 
 
@@ -162,11 +148,11 @@ def test_caption_keeps_money_lines_and_stays_under_the_limit():
 
     money = {"visible": ["Grok $76 yesterday"], "fold": [f"detail line {i} " + "x" * 30 for i in range(40)]}
     many = [{"ts": NOW.isoformat(), "head": f"use it before reset · Grok · login{i}"} for i in range(80)]
-    caption = morning.format_caption(today=NOW, left="Claude 60%", alerts=many, tz=timezone.utc, money=money)
+    caption = morning.format_caption(today=NOW, left="Claude 60%", alerts=many, tz=UTC, money=money)
     text = plain(caption)
     assert len(text) <= 1024 and "+" in text and "more" in text
     assert text.split("\n")[:3] == ["morning quotas · Fri 13 Nov", "Claude 60%", "Grok $76 yesterday"]
     assert caption.count("<blockquote expandable>") == 2
-    quiet = morning.format_caption(today=NOW, left="Claude 60%", alerts=[], tz=timezone.utc,
+    quiet = morning.format_caption(today=NOW, left="Claude 60%", alerts=[], tz=UTC,
                                    money={"visible": [], "fold": []})
     assert quiet == "<b>morning quotas · Fri 13 Nov</b>\nClaude 60%\nno alerts since yesterday"
