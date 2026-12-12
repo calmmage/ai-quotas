@@ -30,6 +30,7 @@ from ai_quotas.storage import load_reset_credits
 from ai_quotas import config, subscriptions, api_tracking, billing_audit, cost_sanity, live_subscriptions, subscription_history
 from ai_quotas.notify import env_or_dotenv
 from ai_quotas.reset_credits import latest_probe, summarize, usable_credits, burn_relaxation
+from ai_quotas.plots.utilization import usage_summary
 from ai_quotas.plots.prep import (
     ACCOUNT_SERIES_BASE,
     LABELS,
@@ -859,6 +860,13 @@ def _vendor_panel_payload(
                         window_usd_value(s, vendor, plan=key, config=config)[0], 2
                     )
                 point_usd.append(priced[key])
+        series_cal, series_rate = cal, tpp
+        if ACCOUNT_SERIES_BASE.get(s, s) == "Claude Fable":
+            series_cal = calibrate_panel_tokens(
+                df, resets, spend_rows, vendor, s, primaries=primaries, tier_start=tier_start,
+                group_epoch_plans=group_plans, is_shared=is_shared,
+            )
+            series_rate = series_cal["tokens_per_pct"] if series_cal else None
         series_payload.append(
             {
                 "label": s,
@@ -869,10 +877,10 @@ def _vendor_panel_payload(
                 "dim": session,
                 "window_usd": round(win_usd, 4),
                 "point_usd": point_usd,
-                "tokens_per_pct": None if session or tpp is None else round(tpp, 4),
-                "flagship_tokens_per_pct": None if session or cal is None else cal["flagship_tokens_per_pct"],
-                "api_usd_per_pct": None if session or cal is None else cal["api_usd_per_pct"],
-                "flagship_unit": None if session or cal is None else cal["flagship_unit"],
+                "tokens_per_pct": None if session or series_rate is None else round(series_rate, 4),
+                "flagship_tokens_per_pct": None if session or series_cal is None else series_cal["flagship_tokens_per_pct"],
+                "api_usd_per_pct": None if session or series_cal is None else series_cal["api_usd_per_pct"],
+                "flagship_unit": None if session or series_cal is None else series_cal["flagship_unit"],
                 "t": [int(ts.timestamp()) for ts in g["ts_local"]],
                 "y": [None if pd.isna(v) else round(float(v), 2) for v in g["remaining_percent"]],
                 "resets_at": _series_reset_unix(g),
@@ -1073,6 +1081,7 @@ def _vendor_panel_payload(
         "resets": rlist,
         "spend": daily_spend_for_vendor(spend_rows, vendor, primaries=primaries),
         "token_calibration": cal,
+        "utilization": usage_summary(sub, spend_rows, vendor, primaries, cal, shared=is_shared),
         "sanity_alerts": [],
     }
 
@@ -1154,7 +1163,7 @@ def _fill_uncalibrated_series_tokens_per_pct(panels: list[dict]) -> None:
         t_usd = float(sub.get("monthly_usd") or 0.0)
         if t_usd <= 0:
             continue
-        non_dim = [s for s in (panel.get("series") or []) if not s.get("dim")]
+        non_dim = [s for s in (panel.get("series") or []) if not s.get("dim") and s.get("window") != "week_fable"]
         if not non_dim or any(s.get("tokens_per_pct") is not None for s in non_dim):
             continue
         prov = str(panel.get("provider") or sub.get("provider") or "").lower()

@@ -28,7 +28,7 @@ def test_accounts_follow_the_web_rules():
     rows = {a.name: a for a in availability.accounts(DOC, NOW)}
     assert set(rows) == {"Claude main", "Codex work", "Agy me", "Agy old"}  # cancelled + unconfigured out
     claude = rows["Claude main"]
-    assert claude.big and [b.name for b in claude.bars] == ["Opus", "Fable"]
+    assert claude.big and [b.name for b in claude.bars] == ["All", "Fable"]
     assert [round(b.tokens or 0) for b in claude.bars] == [160_000_000, 280_000_000]
     assert not rows["Codex work"].big  # $20 plan: a small account
     assert rows["Agy me"].bars[0].pct == 100 and rows["Agy me"].bars[0].tokens is None  # no rate: «—»
@@ -42,7 +42,7 @@ def test_compact_numbers_match_intl():
 def test_terminal_and_picture_show_every_account():
     accounts = availability.accounts(DOC, NOW)
     text = render(accounts, written=None, color=False, columns=100)
-    for needle in ("Weekly availability", "Opus", "160M", "16%", "Small accounts", "Codex work", "Agy old"):
+    for needle in ("Weekly availability", "All", "160M", "16%", "Small accounts", "Codex work", "Agy old"):
         assert needle in text
     png = availability_png(accounts, written=None)
     assert png is None or png.startswith(b"\x89PNG")  # None only without Pillow

@@ -23,7 +23,7 @@ function availabilityAccounts(panels, now) {
     const main = pool(week);
     const big = quotaScalePlan(p).usd > QUOTA_SMALL_MAX_USD;
     const split = p.provider === 'claude' && (pool('week_fable') || p.subscription?.fable_included);
-    const bars = [{name: split ? 'Opus' : '', ...availabilityReading(main, now)}];
+    const bars = [{name: split ? 'All' : '', ...availabilityReading(main, now)}];
     if (split) bars.push({name: 'Fable', ...availabilityReading(pool('week_fable'), now)});
     accounts.push({name: quotaSmallName(p), vendor: p.vendor || '', big, bars, provider: p.provider});
   }
@@ -140,6 +140,71 @@ function wireAvailabilityInteractions(section) {
   });
 }
 
+function utilizationDetails(p) {
+  const u = p.utilization, cal = p.token_calibration;
+  const date = t => new Date(t * 1000).toLocaleDateString('en-GB', {month:'short', day:'numeric'});
+  const count = n => n.toLocaleString('en');
+  const models = Object.entries(u.models).map(([model, n]) =>
+    '<span>' + quotaEscape(model) + ' <b>' + count(n) + '</b></span>').join('');
+  const spread = cal?.token_rate_spread;
+  const basis = cal ? 'Based on ' + cal.segments + (cal.segments === 1 ? ' interval' : ' intervals') +
+    ' since ' + date(cal.sample_start) + (spread == null ? '' : ' · ' + Math.round(100 * spread) + '% variation') :
+    'Too few matched readings to estimate a full week';
+  const fable = p.series.find(s => s.window === 'week_fable')?.tokens_per_pct;
+  return '<div class="usage-breakdown">' +
+    '<b>' + count(u.tokens) + ' tokens · ' + date(u.start) + ' – ' + date(u.end) + '</b>' +
+    '<div>' + count(u.cached) + ' cache reads (' + Math.round(100*u.cached/u.tokens) + '%) · ' + count(u.output) + ' output</div>' +
+    '<div class="usage-models">' + models + '</div>' +
+    '<div>' + u.burn_pct + ' quota points used over ' + u.days + ' days</div>' +
+    '<div>' + basis + (u.shared ? ' · Shared login, local logs only' : '') + '</div>' +
+    (fable ? '<div>Fable limit ≈ ' + availabilityNumber.format(100 * fable) + ' tokens within the total</div>' : '') +
+    '</div>';
+}
+
+function utilizationRow(p) {
+  const u = p.utilization;
+  const pct = Math.round(u.utilization_pct);
+  const days = u.days < 1 ? Math.round(24 * u.days) + 'h' : Math.round(u.days) + 'd';
+  const week = u.full_week_tokens ? availabilityNumber.format(u.full_week_tokens) : '—';
+  return '<details data-plan="' + quotaEscape(p.vendor) + '"><summary class="usage-columns">' +
+    '<span class="usage-trust" data-trust="' + quotaEscape(u.trust) + '">' + quotaEscape(u.trust) + '</span>' +
+    '<span class="usage-plan">' + quotaEscape(quotaSmallName(p)) + '</span>' +
+    '<span><b>' + availabilityNumber.format(u.tokens) + '</b> <small>' + days + '</small></span>' +
+    '<span>' + (u.full_week_tokens ? '≈' : '') + week + '</span>' +
+    '<span class="usage-percent" style="--used:' + Math.min(100, pct) + '%">' + pct + '%</span>' +
+    '</summary>' + utilizationDetails(p) + '</details>';
+}
+
+function renderUtilization(section, panels) {
+  const list = section.querySelector('.usage-list');
+  const rows = panels.filter(p => p.configured && !p.google_ai_billing?.cancelled && p.utilization)
+    .sort((a, b) => b.utilization.utilization_pct - a.utilization.utilization_pct);
+  const html = rows.length ? rows.map(utilizationRow).join('') :
+    '<p>Waiting for matching quota readings and token logs.</p>';
+  if (list._html === html) return;
+  const opened = new Set([...list.querySelectorAll('details[open]')].map(el => el.dataset.plan));
+  const focused = document.activeElement?.closest?.('details')?.dataset.plan;
+  list.innerHTML = list._html = html;
+  list.querySelectorAll('details').forEach(el => {
+    el.open = opened.has(el.dataset.plan);
+    if (el.dataset.plan === focused) el.querySelector('summary').focus({preventScroll:true});
+  });
+}
+
+function wireUsageViews(section) {
+  const buttons = section.querySelectorAll('[data-usage-view]');
+  function select(view) {
+    buttons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.usageView === view)));
+    section.querySelector('.availability-inner').hidden = view !== 'left';
+    section.querySelector('.usage-inner').hidden = view !== 'used';
+  }
+  buttons.forEach(b => b.addEventListener('click', () => {
+    select(b.dataset.usageView);
+    if (typeof quotaLogEvent === 'function') quotaLogEvent('availability_view', b.dataset.usageView, '');
+  }));
+  select(new URLSearchParams(location.search).get('utilization') === '1' ? 'used' : 'left');
+}
+
 function renderAvailability(grid, panels) {
   const accounts = availabilityAccounts(panels, Date.now() / 1000);
   let section = grid.querySelector('.availability-panel');
@@ -149,17 +214,25 @@ function renderAvailability(grid, panels) {
     section.className = 'panel availability-panel';
     section.dataset.vendor = AVAILABILITY_VENDOR;
     section.innerHTML =
-      '<div class="phead"><h2>Weekly availability' +
-      '<button type="button" class="quota-tip-trigger" aria-label="Information for Weekly availability" title="Bar scale &amp; original request" aria-expanded="false" popovertarget="availability-info">' +
+      '<div class="phead"><h2 class="usage-views"><button type="button" data-usage-view="left">Weekly availability</button>' +
+      '<button type="button" data-usage-view="used">Utilization</button>' +
+      '<button type="button" class="quota-tip-trigger" aria-label="Information for Weekly availability" title="How availability and utilization are calculated" aria-expanded="false" popovertarget="availability-info">' +
       '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.7" fill="none" stroke="currentColor" stroke-width="1.35"/><circle cx="8" cy="4.9" r=".9" fill="currentColor"/><path d="M8 7.3v4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>' +
       '<div popover="auto" class="quota-popover quota-info" id="availability-info" role="region" aria-label="Weekly availability information">' +
-      '<p><strong>Bar height</strong> = estimated tokens left · <strong>%</strong> = weekly quota · <strong>&gt;$40/mo</strong> = big squares (Claude split Opus | Fable).</p>' +
+      '<p><strong>Bar height</strong> = estimated tokens left · <strong>%</strong> = weekly quota · <strong>&gt;$40/mo</strong> = big squares (Claude All includes Opus and Fable). Fable has a separate cap inside that total.</p>' +
+      '<p><strong>Utilization</strong> compares the quota used across resets with 100% per seven days. Extra resets or a fast start can put it above 100%. Logs include cache reads. Full weeks assume the observed model and speed mix.</p>' +
+      '<p>Trust reflects sample count and variation in tokens per quota point. Shared accounts are excluded except Grok, where the meter covers everyone.</p>' +
       '<p class="availability-quote">“Just a square grid of remaining availablitity on all BIG accounts (and one simple mini-barplot for the small ones) · For fable &amp; opus split have both as half · bar height = remaining quota, in abs values + % digit” — Petr, 8 Dec 2026 (Codex 01a25391)</p>' +
-      '</div></h2></div><div class="availability-body"><div class="availability-inner"></div></div>';
+      '</div></h2></div><div class="availability-body"><div class="availability-inner"></div>' +
+      '<div class="usage-inner" hidden><div class="usage-columns usage-labels">' +
+      '<span>Trust</span><span>Account</span><span>Used</span><span>Full wk</span><span>Quota</span></div>' +
+      '<div class="usage-list"></div><p>Used includes cache reads. Full week estimates tokens at 100% quota. Select a row for models.</p></div></div>';
+    wireUsageViews(section);
     grid.prepend(section);
     if (typeof bindQuotaPopovers === 'function') bindQuotaPopovers(section.querySelector('.phead'));
     wireAvailabilityInteractions(section);
   }
+  renderUtilization(section, panels);
   const big = accounts.filter(a => a.big), small = accounts.filter(a => !a.big);
   const html = availabilityGroup(big, false) + (small.length ? '<h3>Small accounts</h3>' + availabilityGroup(small, true) : '');
   if (section._html !== html) {

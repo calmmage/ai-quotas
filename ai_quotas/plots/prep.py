@@ -2214,12 +2214,17 @@ def calibrate_panel_tokens(
                     ]
                     if not prev_other.empty:
                         g = g[g["ts_local"] >= t_new]
+    from .utilization import calibration_rows, fable_entries, rate_spread
+
+    eff_primaries = primaries if primaries is not None else df.attrs.get("primaries")
+    acct, is_primary = _vendor_account_scope(vendor, eff_primaries)
+    g = calibration_rows(g, providers[0], acct)
     segs = _burn_segments(g, resets, vendor, series)
     if not segs:
         return None
-    eff_primaries = primaries if primaries is not None else df.attrs.get("primaries")
-    acct, is_primary = _vendor_account_scope(vendor, eff_primaries)
     entries = _as_spend_index(spend_rows).for_vendor(vendor, account=acct, is_primary=is_primary)
+    if ACCOUNT_SERIES_BASE.get(series, series) == "Claude Fable":
+        entries = fable_entries(entries)
     if not entries:
         return None
     first_spend_ts = entries.first_epoch if hasattr(entries, "first_epoch") else min(e[0] for e in entries)
@@ -2268,6 +2273,8 @@ def calibrate_panel_tokens(
         "flagship_unit": flagship_unit_for(providers[0]),
         "burn_pct_sampled": round(burn_pct, 1),
         "segments": len(kept),
+        "token_rate_spread": rate_spread(kept, raw_total / burn_pct),
+        "sample_start": int(kept[0]["t0"]),
         "outliers_filtered": len(dropped_out),
         "dropped_segments": dropped_out,
         "dominant_model": dom_model,

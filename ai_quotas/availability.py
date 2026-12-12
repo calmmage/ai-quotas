@@ -8,7 +8,7 @@ is ``plots/static/availability.js``; keep the rules below in step with it.
 
 Rules (as in the web panel): bar height = estimated tokens left (% × tokens per %), scaled to the
 largest bar of its group; plans above $40/month are big squares, the rest one row of minis; a
-Claude plan with Fable is split Opus | Fable; a reading older than 6 h or past its reset is «—».
+Claude plan with Fable is split All | Fable; a reading older than 6 h or past its reset is «—».
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ FABLE_COLOR = "#c6a05d"
 
 @dataclass(frozen=True)
 class Bar:
-    name: str  # "Opus" / "Fable" in a split square, "" otherwise
+    name: str  # "All" / "Fable" in a split square, "" otherwise
     pct: float | None
     tokens: float | None
     color: str
@@ -83,7 +83,7 @@ def accounts(doc: dict[str, Any] | None, now: float | None = None) -> list[Accou
         fable = pool("week_fable")
         split = provider == "claude" and bool(fable or (p.get("subscription") or {}).get("fable_included"))
         color = COLORS.get(provider, "#888888")
-        bars = [Bar("Opus" if split else "", *_reading(main, moment), color)]
+        bars = [Bar("All" if split else "", *_reading(main, moment), color)]
         if split:
             bars.append(Bar("Fable", *_reading(fable, moment), FABLE_COLOR))
         name = str(p.get("vendor") or "").split(" · ")[0]

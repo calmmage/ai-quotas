@@ -20,18 +20,24 @@ token_limit ≈ tokens_we_measured / (Δused_percent / 100)
 leftover_tokens ≈ remaining_percent / 100 * token_limit
 ```
 
-using **only recent** windows (current reset period), because plans change.
+The dashboard uses the observed model and speed mix for each account. A change in cache use, model or speed can change how many tokens a full week delivers.
 
-Benchmark models (smartest defaults — one per vendor family):
+## Utilization
 
-| family | benchmark model |
-|--------|-----------------|
-| claude | Opus (latest) |
-| codex  | ChatGPT / Sol-class flagship |
-| gemini | Gemini Pro |
-| grok   | Grok 4.5 |
+Weekly availability remains the default. Select **Utilization** or open an engine with `?utilization=1`. Expand a row for exact model counts, cache reads, output, dates and variation.
 
-Same model for calibration and for "what does 1% of quota buy me?"
+- **Used** sums positive harvested `spend_turns.total_tokens` between the first and last real readings in the trailing 30 days. For Gemini the interval begins no earlier than the current plan. Cache reads count each time. Missing logs cannot establish zero use.
+- **Quota** is the sum of net percentage points used within reset cycles times seven divided by elapsed days. For example, 250 points in 14 days gives 125%. Extra resets or using a week early can take this above 100%. Gaps can hide resets. Shared logins are omitted except Grok, whose meter includes everyone while token counts cover only harvested logs.
+- **Full wk** projects the tokens measured during qualifying same-tier intervals to 100 quota points. Reset boundaries, gaps over 12 hours and drops of at least five points split intervals. Each needs at least five points of usage. The existing coverage and outlier checks still apply. Fable uses only Fable turns against its own meter. Its cap sits inside All.
+- **Trust** describes the projection. Shared logins, a single interval, less than 25 points or over 40% variation give Low. High requires at least four intervals, at least 100 points and at most 20% variation. Other measured estimates get Medium. Variation is the burn-weighted coefficient of variation in tokens per point.
+
+A node can record a rate change or long meter outage per account in `config.toml`. Both settings are optional and affect calibration only. Use timestamps with time zones. The excluded interval must exceed 12 hours so it divides the calibration segments.
+
+```toml
+[token_calibration.codex."example@example.com"]
+since = 2026-01-01T00:00:00Z
+exclude = [2026-01-10T00:00:00Z, 2026-01-11T00:00:00Z]
+```
 
 ## Data sources (local, already on disk)
 
@@ -41,26 +47,3 @@ Same model for calibration and for "what does 1% of quota buy me?"
 | codex  | rollout/session jsonl usage blocks |
 | grok   | per-turn session logs (not subscription quota) — sum for calibration |
 | gemini | extra adapter; session logs if present (not in the public wheel) |
-
-Live harvest is `ai-quotas spend` → SQLite `spend_turns`. Calibration uses `total_tokens` in the current reset period of the vendor's primary series.
-
-## Method (v0)
-
-1. Current reset period = samples after the last used%-drop reset (not claimed `resets_at`).
-2. Sum `total_tokens` from spend for that provider in `[t0, t1]`.
-3. `Δused%` = used at t1 − used at t0 on the primary week series.
-4. If `Δused% ≥ 5` and tokens > 0: `tokens_per_pct = tokens / Δused%`.
-5. Never invent if Δpct is small.
-
-Claude `total_tokens` includes cache-read. That overstates billable tokens; leftover is a `~` estimate.
-
-## Display
-
-- Hover / reset labels: leftover $ (subscription leftover) and `~N tok` when calibrated.
-- Daily spend strip is a **separate** grain (turns per local day), not on the % axis.
-- Grok API `u` is never labeled as tokens.
-- Uncalibrated → omit tokens, do not show 0.
-
-## Status
-
-23 Aug 2026: v0 is wired into `ai_quotas.plots.prep.tokens_per_percent` and plot hover/labels.
