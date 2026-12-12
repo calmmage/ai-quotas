@@ -1662,9 +1662,13 @@ def _cmd_alert(args: argparse.Namespace, path: Path) -> int:
         # A preview never marks today's scheduled report as sent.
         report = run_morning(path=path, force=True, record=False,
                              send=not (args.dry_run or args.no_send))
-        print(f"morning delivery={report['delivery']} photos={len(report.get('photos') or [])} "
-              f"alerts={report.get('alerts')}")
+        print(f"morning delivery={report['delivery']} events_delivery={report.get('events_delivery')} "
+              f"photos={len(report.get('photos') or [])} alerts={report.get('alerts')}")
         print(report.get("caption") or "")
+        if report.get("alerts") and report.get("events_fallback"):
+            print()
+            print("bundled events report:")
+            print(report["events_fallback"])
         if args.png_dir:
             out = Path(args.png_dir).expanduser()
             out.mkdir(parents=True, exist_ok=True)
@@ -1688,13 +1692,15 @@ def _cmd_alert(args: argparse.Namespace, path: Path) -> int:
     else:
         print(
             f"alerts firing={report['firing']} new={report['new']} "
-            f"delivery={report['delivery']}"
+            f"delivery={report['delivery']} urgent={report.get('urgent', 'skip')}"
         )
-        for text in report.get("messages") or []:
-            print(text)
-            print()
+        if report.get("messages"):
+            print("queued for next-day report:")
+            for text in report["messages"]:
+                print(text)
+                print()
         if report.get("urgent_message"):
-            print("urgent DM:")
+            print("urgent (petrlavrovurgent / calm-notifications / notch banner):")
             print(report["urgent_message"])
         if args.png_dir and args.dry_run:
             from ai_quotas import core

@@ -15,7 +15,17 @@ from ai_quotas.reset_credits import credit_row, none_row
 from ai_quotas.storage import append_reset_credits, append_samples
 
 NOW = datetime(2026, 11, 3, 5, 0, tzinfo=timezone.utc)  # 08:00 Moscow
-CHECK = Path.home() / ".claude/skills/write:telegram-formatting/check.py"
+CHECK = next(
+    (
+        p for p in (
+            Path.home() / ".claude/skills/write:telegram-formatting/check.py",
+            Path.home() / ".agy-profiles/main/.agents/skills/write:telegram-formatting/check.py",
+            Path.home() / ".agents/skills/write:telegram-formatting/check.py",
+        )
+        if p.is_file()
+    ),
+    Path.home() / ".claude/skills/write:telegram-formatting/check.py",
+)
 
 
 def reading(provider, account, used, ts, reset, window="week", **extra):
@@ -63,14 +73,17 @@ def test_fable_refresh_after_the_week_alert_is_not_a_second_message(tmp_path):
         reading("claude", "a@example.test", 0, NOW - timedelta(minutes=40), deadline + timedelta(days=7)),
     ])
     sent = []
-    run_alerts(path=db, state_file=state, now=NOW, sender=lambda m: sent.append(m) or "sent")
-    assert len(sent) == 1
+    first = run_alerts(path=db, state_file=state, now=NOW, sender=lambda m: sent.append(m) or "sent")
+    assert first["delivery"] == "bundled" and sent == []
+    log_file = tmp_path / "alert-log.jsonl"
+    assert len(log_file.read_text().splitlines()) == 1
     append_samples(db, [
         reading("claude", "a@example.test", 10, NOW - timedelta(minutes=70), deadline, "week_fable"),
         reading("claude", "a@example.test", 0, NOW - timedelta(minutes=5), deadline + timedelta(days=7), "week_fable"),
     ])
     later = run_alerts(path=db, state_file=state, now=NOW, sender=lambda m: sent.append(m) or "sent")
-    assert later["new"] == 1 and len(sent) == 1
+    assert later["new"] == 1 and sent == []
+    assert len(log_file.read_text().splitlines()) == 1
     assert run_alerts(path=db, state_file=state, now=NOW, dry_run=True)["new"] == 0
 
 
@@ -130,13 +143,15 @@ def test_use_it_before_reset_goes_out_once_per_cycle(tmp_path):
     sent = []
     send = lambda m: sent.append(m) or "sent"
     first = run_alerts(path=db, state_file=state, now=NOW, include_reset_soon=True, sender=send)
-    assert [m.split("\n")[0] for m in sent] == ["<b>use it before reset · Grok</b>"]
-    assert first["urgent_message"] == "use it before reset · Grok\n86% left · refresh in 23h"
+    assert first["delivery"] == "bundled" and sent == []
+    assert first["urgent_message"] == "" and first["urgent"] == "skip"
+    log = [json.loads(line) for line in (tmp_path / "alert-log.jsonl").read_text().splitlines()]
+    assert [e["head"] for e in log] == ["use it before reset · Grok"]
     # 31 minutes later, a deadline that jittered by seconds: nothing new (23:14 / 23:45).
     later = NOW + timedelta(minutes=31)
     append_samples(db, spare_rows(now=later, deadline=NOW + timedelta(hours=23, seconds=40)))
     run_alerts(path=db, state_file=state, now=later, include_reset_soon=True, sender=send)
-    assert len(sent) == 1
+    assert len((tmp_path / "alert-log.jsonl").read_text().splitlines()) == 1
 
 
 def test_a_window_that_just_refreshed_gets_no_warning_for_the_old_cycle(tmp_path):
@@ -196,20 +211,30 @@ def test_every_new_shape_passes_the_telegram_check(tmp_path):
 def test_each_live_alert_carries_its_plot_and_text_survives_a_photo_failure(tmp_path, monkeypatch):
     db, state = tmp_path / "q.sqlite3", tmp_path / "state.json"
     append_samples(db, spare_rows())
-    photos, cards = [], []
+    photos, cards, urgents = [], [], []
     monkeypatch.setattr(alerts, "send_telegram_photo",
-                        lambda png, caption, parse_mode: photos.append((png, caption)) or "error:400")
+                        lambda png, caption, parse_mode: photos.append((png, caption)) or "sent")
     monkeypatch.setattr(alerts, "send_card", lambda card, fallback: cards.append((card, fallback)) or "sent")
-    monkeypatch.setattr(alerts, "send_urgent", lambda text: "skip")
+    monkeypatch.setattr(alerts, "send_urgent", lambda text: urgents.append(text) or "sent")
     report = run_alerts(path=db, state_file=state, now=NOW, include_reset_soon=True)
-    assert report["delivery"] == "sent"
-    assert len(photos) == 1 and photos[0][0].startswith(b"\x89PNG")
-    card, fallback = cards[0]  # the plot failed; the same alert went out as Lev's card
-    assert fallback == photos[0][1]
-    assert card.startswith("<p><b>{clock} use it before reset · Grok</b></p><p>86% left")
-    assert "<details><summary>refresh date</summary>" in card
+    assert report["delivery"] == "bundled"
+    assert photos == [] and cards == [] and urgents == []
     log = [json.loads(line) for line in (tmp_path / "alert-log.jsonl").read_text().splitlines()]
     assert [e["head"] for e in log] == ["use it before reset · Grok"]
+    assert log[0]["visible"].startswith("86% left")
+
+    albums, morning_cards = [], []
+    next_morning = NOW + timedelta(days=1)
+    mrep = morning.run_morning(
+        path=db, state_file=state, now=next_morning,
+        sender=lambda caption, pics: albums.append((caption, pics)) or "sent",
+        card_sender=lambda card, fb: morning_cards.append((card, fb)) or "sent",
+    )
+    assert mrep["delivery"] == "sent" and mrep["events_delivery"] == "sent"
+    assert len(albums) == 1 and len(morning_cards) == 1
+    assert "use it before reset · Grok" in morning_cards[0][0]
+    assert "86% left" in morning_cards[0][0]
+    assert "bundle_cursor" in alerts.load_state(state)
 
 
 def test_plot_png_is_a_png_and_none_without_data():

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from ai_quotas.alerts import run_alerts
+from ai_quotas.alerts import load_state, log_path, run_alerts
 from ai_quotas.storage import append_samples
 from ai_quotas import core
 
@@ -32,13 +32,19 @@ def test_reset_notifications_reach_each_account_once_and_retry(tmp_path, monkeyp
     preview = run(dry_run=True)
     assert len([i for i in preview["items"] if i["kind"] == "reset"]) == 2
     assert not state.exists()
-    assert run("error:offline")["delivery"] == "error:offline"
-    sent.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr("ai_quotas.alerts.append_log", lambda *_a, **_kw: False)
+        assert run()["delivery"] == "error:log-write"
+        assert sent == []
+        assert load_state(state)["sent"] == {}
     delivered = run()
-    assert delivered["delivery"] == "sent"
+    assert delivered["delivery"] == "bundled"
+    assert delivered["reset_delivery"] == "bundled"
+    assert sent == []
     # One message per login; the login is named because two are connected.
-    assert [m.split("\n")[0] for m in sent] == [
+    assert [m.split("\n")[0] for m in delivered["messages"]] == [
         "<b>scheduled quota refresh · Claude · first</b>", "<b>scheduled quota refresh · Claude · second</b>"]
+    assert log_path(state).is_file()
     assert run()["new"] == 0
 
 
@@ -192,11 +198,13 @@ def test_random_alert_receipt_matches_delivered_emoji_and_does_not_renotify(tmp_
     delivered = []
     sender = lambda message: delivered.append(message) or "sent"
     report = run_alerts(path=db, state_file=state, now=NOW, sender=sender)
-    assert len(delivered) == 4  # one login, one message
-    assert report["reset_message"] == "\n\n".join(delivered)
-    assert all(message.count("<tg-emoji ") == 1 for message in delivered)
+    assert delivered == []  # bundled for next-day report, not sent immediately
+    assert report["delivery"] == "bundled"
+    assert len(report["messages"]) == 4  # one login, one bundled entry
+    assert report["reset_message"] == "\n\n".join(report["messages"])
+    assert all(message.count("<tg-emoji ") == 1 for message in report["messages"])
     assert run_alerts(path=db, state_file=state, now=NOW, sender=sender)["new"] == 0
-    assert len(delivered) == 4
+    assert delivered == []
 
 
 def test_no_reset_from_jitter_expired_error_missing_data_or_old_history(tmp_path):
@@ -226,14 +234,14 @@ def test_reset_dedupe_survives_deadline_and_batch_failure_retries_only_unsent(tm
     for i in range(4):
         append_samples(db, [reading(f"a{i}@example.test", 99, NOW-timedelta(hours=1), NOW-timedelta(minutes=5)),
                             reading(f"a{i}@example.test", 0, NOW, NOW+timedelta(days=7))])
-    calls = []
-    def send(message):
-        calls.append(message)
-        return "sent" if len(calls) == 1 else "error:offline"
-    run_alerts(path=db, state_file=state, now=NOW, sender=send)
-    assert len(calls) == 2  # the first error stops this run
+    with monkeypatch.context() as mp:
+        mp.setattr("ai_quotas.alerts.append_log", lambda *_a, **_kw: False)
+        failed = run_alerts(path=db, state_file=state, now=NOW, sender=lambda _: "sent")
+        assert failed["delivery"] == "error:log-write"
+        assert load_state(state)["sent"] == {}
     retried = run_alerts(path=db, state_file=state, now=NOW, sender=lambda _: "sent")
-    assert sorted(i["account"] for i in retried["items"]) == [f"a{i}@example.test" for i in (1, 2, 3)]
+    assert retried["delivery"] == "bundled"
+    assert sorted(i["account"] for i in retried["items"]) == [f"a{i}@example.test" for i in range(4)]
     assert run_alerts(path=db, state_file=state, now=NOW+timedelta(minutes=1), dry_run=True)["new"] == 0
 
 

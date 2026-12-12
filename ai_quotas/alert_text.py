@@ -29,6 +29,7 @@ APP = {
 WINDOW_NAMES = {
     "week": "week", "month": "month", "week_fable": "Fable week",
     "week_gemini_pro": "Gemini week",
+    "week_gemini_flash": "Gemini Flash week",
     "week_gemini_argon": "Argon week", "credit_grant": "prepaid grant",
 }
 REFRESH_ACTION = {
@@ -197,6 +198,11 @@ _CARD = {
 }
 
 
+def alert_parts(item: dict[str, Any], logins: dict[str, set[str]], tz: tzinfo) -> tuple[str, str, list[str]]:
+    """Public alias for ``_alert_parts``."""
+    return _alert_parts(item, logins, tz)
+
+
 def format_alert(item: dict[str, Any], *, logins: dict[str, set[str]], tz: tzinfo,
                  marker: str = "") -> str:
     """Caption HTML for one burn / spare / expiring-credit alert."""
@@ -235,6 +241,12 @@ def _refresh_parts(items: list[dict[str, Any]], logins: dict[str, set[str]],
         f"seen {when(main.get('observed_at'), tz)}" if main.get("observed_at") else "",
     ]
     return head(REFRESH_ACTION[kind], provider, main.get("account"), logins), visible, fold
+
+
+def refresh_parts(items: list[dict[str, Any]], logins: dict[str, set[str]],
+                  tz: tzinfo) -> tuple[str, str, list[str]]:
+    """Public alias for ``_refresh_parts``."""
+    return _refresh_parts(items, logins, tz)
 
 
 def format_refresh(items: list[dict[str, Any]], *, logins: dict[str, set[str]], tz: tzinfo,

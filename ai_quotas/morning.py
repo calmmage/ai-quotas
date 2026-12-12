@@ -17,19 +17,21 @@ from __future__ import annotations
 
 import html
 import sys
-from datetime import datetime, timedelta, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ai_quotas import availability, core
-from ai_quotas.availability_png import availability_png
 from ai_quotas.accounts import primary_accounts, primary_only
 from ai_quotas.alert_plot import PLOT_WINDOWS, plot_png
+from ai_quotas.alert_report import format_events_card, read_bundled_events
 from ai_quotas.alert_text import app_name, local_tz, login_tag, logins_by_app
-from ai_quotas.alerts import load_state, read_log, save_state
-from ai_quotas.notify import CAPTION_LIMIT, send_telegram_album
-from ai_quotas.paths import samples_path
+from ai_quotas.alerts import load_state, log_path, save_state
+from ai_quotas.availability_png import availability_png
 from ai_quotas.morning_money import money_section
+from ai_quotas.notify import CAPTION_LIMIT, send_card, send_telegram_album
+from ai_quotas.paths import samples_path
 from ai_quotas.stacked_plot import build_stacks, left_percent, load_panels, stack_png
 
 MORNING_HOUR = 8
@@ -106,7 +108,7 @@ def _fresh_apps(all_samples: list[dict[str, Any]], now: datetime, hours: float =
         if row.get("status") != "ok" or not isinstance(row.get("provider"), str):
             continue
         ts = core.parse_ts(row.get("observed_at") or row.get("ts"))
-        if ts is not None and now - ts.replace(tzinfo=ts.tzinfo or timezone.utc) <= timedelta(hours=hours):
+        if ts is not None and now - ts.replace(tzinfo=ts.tzinfo or UTC) <= timedelta(hours=hours):
             out.add(row["provider"])
     return out
 
@@ -135,6 +137,10 @@ def _left_line(result: dict[str, Any], stacks: dict[str, dict[str, Any]] | None 
     return " · ".join(bits)
 
 
+def _fold_block(rows: list[str]) -> str:
+    return "\n<blockquote expandable>" + html.escape("\n".join(rows)) + "</blockquote>"
+
+
 def format_caption(*, today: datetime, left: str, alerts: list[dict[str, Any]], tz: Any,
                    money: dict[str, list[str]] | None = None) -> str:
     """Telegram HTML under the caption limit.
@@ -151,12 +157,11 @@ def format_caption(*, today: datetime, left: str, alerts: list[dict[str, Any]], 
     lines = []
     for entry in alerts:
         ts = core.parse_ts(entry.get("ts"))
-        stamp = ts.replace(tzinfo=ts.tzinfo or timezone.utc).astimezone(tz) if ts else None
+        stamp = ts.replace(tzinfo=ts.tzinfo or UTC).astimezone(tz) if ts else None
         prefix = f"{stamp:%a %H:%M} " if stamp else ""
         lines.append(prefix + str(entry.get("head") or entry.get("kind") or ""))
     summary = (f"{count} alert since yesterday" if count == 1
                else f"{count} alerts since yesterday" if count else "no alerts since yesterday")
-    fold = lambda rows: "\n<blockquote expandable>" + html.escape("\n".join(rows)) + "</blockquote>"
     out = "\n".join([f"<b>{html.escape(head)}</b>", *(html.escape(x) for x in (second, *money_shown) if x)])
     used = len(head) + len(second) + sum(len(x) + 1 for x in money_shown) + 2
     if money_fold:
@@ -164,7 +169,7 @@ def format_caption(*, today: datetime, left: str, alerts: list[dict[str, Any]], 
         while money_fold and used + len("\n".join(money_fold)) + 2 > CAPTION_LIMIT - len(summary) - 40:
             money_fold.pop()
         if money_fold:
-            out += fold(money_fold)
+            out += _fold_block(money_fold)
             used += len("\n".join(money_fold)) + 2
     out += "\n" + html.escape(summary)
     used += len(summary) + 1
@@ -172,11 +177,11 @@ def format_caption(*, today: datetime, left: str, alerts: list[dict[str, Any]], 
         return out
     budget = CAPTION_LIMIT - used - 4
     kept = list(lines)
-    while kept and len("\n".join(kept + [f"+{count} more"])) > budget:
+    while kept and len("\n".join([*kept, f"+{count} more"])) > budget:
         kept.pop()
     if len(kept) < count:
         kept.append(f"+{count - len(kept)} more")
-    return out + fold(kept)
+    return out + _fold_block(kept)
 
 
 def _is_live_samples(path: str | Path | None) -> bool:
@@ -218,16 +223,17 @@ def _refresh_panels_if_stale(
 def build(*, path: str | Path | None = None, state_file: str | Path | None = None,
           now: datetime | None = None, panels_file: str | Path | None = None,
           include_photos: bool = True, since: datetime | None = None) -> dict[str, Any]:
-    moment = now or datetime.now(timezone.utc)
-    moment = moment.replace(tzinfo=moment.tzinfo or timezone.utc)
+    moment = now or datetime.now(UTC)
+    moment = moment.replace(tzinfo=moment.tzinfo or UTC)
     tz = local_tz()
     local = moment.astimezone(tz)
     all_samples = core.load_samples(
         path if path is not None else samples_path(), all_accounts=True, since=since,
     )
     result = core.evaluate(primary_only(all_samples, all_samples), now=moment)
-    since_alerts = (local.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1))
-    alerts = read_log(state_file, since=since_alerts.astimezone(timezone.utc))
+    state = load_state(state_file)
+    alerts = read_bundled_events(log_path(state_file), state=state, now=moment, tz=tz)
+    events_card, events_fallback = format_events_card(alerts, today=local, tz=tz)
     doc = _refresh_panels_if_stale(path=path, panels_file=panels_file, moment=moment)
     stacks = build_stacks(doc)
     if include_photos:
@@ -247,7 +253,8 @@ def build(*, path: str | Path | None = None, state_file: str | Path | None = Non
     caption = format_caption(today=local, left=_left_line(result, stacks, recent), alerts=alerts, tz=tz,
                              money=money)
     return {"date": local.date().isoformat(), "caption": caption, "photos": photos,
-            "panels": shown, "alerts": len(alerts)}
+            "panels": shown, "alerts": len(alerts),
+            "events_card": events_card, "events_fallback": events_fallback}
 
 
 def _written(doc: dict[str, Any] | None) -> datetime | None:
@@ -266,21 +273,33 @@ def due(state: dict[str, Any], now: datetime) -> bool:
 def run_morning(*, path: str | Path | None = None, state_file: str | Path | None = None,
                 now: datetime | None = None, send: bool = True, force: bool = False,
                 record: bool = True, sender: Callable[[str, list[bytes]], str] | None = None,
+                card_sender: Callable[[str, str], str] | None = None,
                 panels_file: str | Path | None = None) -> dict[str, Any]:
-    """Send the report once per local day. Returns {'delivery', ...}.
-
-    ``record=False`` (the manual preview) leaves today's scheduled report due.
-    """
-    moment = now or datetime.now(timezone.utc)
-    moment = moment.replace(tzinfo=moment.tzinfo or timezone.utc)
+    """Send the morning plots album + comprehensive bundled events card once per day."""
+    moment = now or datetime.now(UTC)
+    moment = moment.replace(tzinfo=moment.tzinfo or UTC)
     state = load_state(state_file)
     if not force and not due(state, moment):
-        return {"delivery": "not-due"}
+        return {"delivery": "not-due", "events_delivery": "not-due"}
     report = build(path=path, state_file=state_file, now=moment, panels_file=panels_file)
     if not send:
-        return {**report, "delivery": "not-sent"}
+        return {**report, "delivery": "not-sent", "events_delivery": "not-sent"}
     deliver = sender or (lambda caption, photos: send_telegram_album(photos, caption=caption, parse_mode="HTML"))
-    status = deliver(report["caption"], report["photos"])
-    if record and status in {"sent", "skip"}:
-        save_state({**load_state(state_file), "morning": report["date"]}, state_file)
-    return {**report, "delivery": status}
+    album_already_sent = record and state.get("morning_album") == report["date"]
+    status = "sent" if album_already_sent else deliver(report["caption"], report["photos"])
+    if record and status in {"sent", "skip"} and not album_already_sent:
+        save_state({**load_state(state_file), "morning_album": report["date"]}, state_file)
+    events_status = "skip"
+    need_events_card = bool(report["alerts"]) and (card_sender is not None or sender is None)
+    if need_events_card and status in {"sent", "skip"}:
+        send_events = card_sender or (lambda card, fb: send_card(card, fallback=fb))
+        events_status = send_events(report["events_card"], report["events_fallback"])
+    events_ok = (not need_events_card) or events_status in {"sent", "skip"}
+    if record and status in {"sent", "skip"} and events_ok:
+        save_state({
+            **load_state(state_file),
+            "morning": report["date"],
+            "morning_album": report["date"],
+            "bundle_cursor": moment.isoformat(timespec="seconds"),
+        }, state_file)
+    return {**report, "delivery": status, "events_delivery": events_status}

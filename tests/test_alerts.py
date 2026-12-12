@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_quotas import core, reset_check
+from ai_quotas import alerts, core, reset_check
 from ai_quotas.alerts import (
     apply_dedupe,
     burn_severity,
@@ -165,7 +165,7 @@ def test_reset_soon_high_remaining():
     assert items_from_evaluate(result) == []
     items = items_from_evaluate(result, include_reset_soon=True)
     kinds = {i["kind"] for i in items}
-    assert kinds == {"spare", "spare_urgent"}
+    assert kinds == {"spare"}
     assert items[0]["remaining"] == 80.0
 
 
@@ -185,11 +185,11 @@ def test_reset_soon_skips_5h_and_low_remaining():
     (50.1, 48, {"2d"}),
     (50.1, 48.1, set()),
     (50.1, 24.01, {"2d"}),           # still the two-day window
-    (50.1, 24, {"1d", "urgent"}),    # last day, more than half: both notes
+    (50.1, 24, {"1d"}),              # last day: bundled into next-day report, never urgent
     (25.1, 20, {"1d"}),
     (25, 20, set()),                 # "more than a quarter"
     (80, 36, {"2d"}),
-    (80, 12, {"1d", "urgent"}),
+    (80, 12, {"1d"}),
     (10, 10, set()),
     (90, 0, set()),
     (90, -1, set()),
@@ -379,10 +379,12 @@ def test_run_alerts_sender_persists(tmp_path: Path, monkeypatch):
         sender=lambda text: sent.append(text) or "sent",
     )
     assert report["new"] >= 1
-    assert sent and sent[0].startswith("<b>use it before reset · Claude</b>")
+    assert report["delivery"] == "bundled"
+    assert sent == []  # routine alerts bundle for the next day instead of sending immediately
+    log_rows = [json.loads(line) for line in (tmp_path / "alert-log.jsonl").read_text().splitlines()]
+    assert [r["head"] for r in log_rows] == ["use it before reset · Claude"]
     stored = json.loads(state.read_text())
     assert stored["sent"]
-    sent.clear()
     report2 = run_alerts(
         path=tmp_path / "unused.jsonl",
         state_file=state,
@@ -393,6 +395,7 @@ def test_run_alerts_sender_persists(tmp_path: Path, monkeypatch):
     )
     assert report2["new"] == 0
     assert sent == []
+    assert len((tmp_path / "alert-log.jsonl").read_text().splitlines()) == 1
 
 
 @pytest.mark.parametrize("mode", [{"dry_run": True}, {"send": False}])
@@ -414,21 +417,24 @@ def test_burn_delivery_retries_and_persists_escalation(tmp_path: Path, monkeypat
          "used_percent": 80.0, "resets_at": reset.isoformat(), "status": "ok"},
     ]
     monkeypatch.setattr("ai_quotas.core.load_samples", lambda *a, **k: samples)
+    monkeypatch.setattr("ai_quotas.alerts.dispatch_urgent_burn", lambda *a, **k: {"telegram_urgent": "skip", "calm_notify": "skip", "notch_banner": "skip"})
     state = tmp_path / "alert-state.json"
-    deliveries = []
+    real_append = alerts.append_log
+    fail_log = {"fail": True}
+    monkeypatch.setattr(alerts, "append_log", lambda entries, sf=None: False if fail_log["fail"] else real_append(entries, sf))
 
-    def run(status="sent"):
-        return run_alerts(
-            path=tmp_path / "unused.jsonl", state_file=state, now=NOW,
-            sender=lambda msg: deliveries.append(msg) or status,
-        )
+    def run():
+        return run_alerts(path=tmp_path / "unused.jsonl", state_file=state, now=NOW)
 
     # Actual sample math: 2%/h = 336% of weekly pace, remaining 20%.
-    assert run("error:offline")["delivery"] == "error:offline"
+    assert run()["delivery"] == "error:log-write"
     assert json.loads(state.read_text())["sent"] == {}
-    assert run()["items"][0]["severity"] == "WARN"
+    fail_log["fail"] = False
+    rep = run()
+    assert rep["delivery"] == "bundled"
+    assert rep["items"][0]["severity"] == "WARN"
     assert run()["new"] == 0
-    # Missing provider and a quiet reading do not forget the sent warning.
+    # Missing provider and a quiet reading do not forget the logged warning.
     current = list(samples)
     samples.clear()
     assert run()["new"] == 0
@@ -437,16 +443,23 @@ def test_burn_delivery_retries_and_persists_escalation(tmp_path: Path, monkeypat
     assert run()["new"] == 0
     samples[0]["used_percent"] = 78.0
     assert run()["new"] == 0
-    # 3%/h = 504%; a failed escalation retries without forgetting WARN.
+    # 3%/h = 504%; a failed log write retries without forgetting WARN.
     samples[0]["used_percent"] = 77.0
-    assert run("error:offline")["items"][0]["severity"] == "STOP"
-    assert next(iter(json.loads(state.read_text())["sent"].values()))["severity"] == "WARN"
-    assert run()["items"][0]["severity"] == "STOP"
+    fail_log["fail"] = True
+    failed = run()
+    assert failed["delivery"] == "error:log-write"
+    assert any(it["kind"] == "burn" and it["severity"] == "STOP" for it in failed["items"])
+    burn_meta = next(v for v in json.loads(state.read_text())["sent"].values() if v["kind"] == "burn")
+    assert burn_meta["severity"] == "WARN"
+    fail_log["fail"] = False
+    upgraded = run()
+    assert any(it["kind"] == "burn" and it["severity"] == "STOP" for it in upgraded["items"])
     samples[0]["used_percent"] = 78.0
     assert run()["new"] == 0
     samples[0]["used_percent"] = 77.0
     assert run()["new"] == 0
-    assert len(deliveries) == 4  # failed WARN, WARN, failed STOP, STOP
+    log_heads = [json.loads(line)["head"] for line in (tmp_path / "alert-log.jsonl").read_text().splitlines()]
+    assert "burn warning · Claude" in log_heads and "burn stop · Claude" in log_heads
 
 
 def test_heartbeat_due():
@@ -551,13 +564,12 @@ def test_run_alerts_triggers_reset_checker_on_manual_and_unexpected(tmp_path: Pa
         checks.append((prov, acct, db))
         return {"provider": prov, "account": acct, "status": "ok"}
 
-    # dry_run, send=False, and failed Telegram delivery never trigger reset checks.
+    # dry_run, send=False, and failed log write never trigger reset checks.
     assert run_alerts(
         path=tmp_path / "db.sqlite3",
         state_file=tmp_path / "s1.json",
         dry_run=True,
         now=NOW,
-        sender=lambda _: "sent",
         reset_checker=spy_checker,
     )["reset_checks"] == []
     assert run_alerts(
@@ -567,34 +579,35 @@ def test_run_alerts_triggers_reset_checker_on_manual_and_unexpected(tmp_path: Pa
         now=NOW,
         reset_checker=spy_checker,
     )["reset_checks"] == []
+    real_append = alerts.append_log
+    monkeypatch.setattr(alerts, "append_log", lambda *a, **k: False)
     assert run_alerts(
         path=tmp_path / "db.sqlite3",
         state_file=tmp_path / "s3.json",
         now=NOW,
-        sender=lambda _: "error:offline",
         reset_checker=spy_checker,
     )["reset_checks"] == []
+    monkeypatch.setattr(alerts, "append_log", real_append)
     assert checks == []
 
-    # Successful delivery triggers once per (provider, account) for manual + unexpected, never scheduled.
+    # Successful bundling triggers once per (provider, account) for manual + unexpected, never scheduled.
     db_path = tmp_path / "db.sqlite3"
     rep = run_alerts(
         path=db_path,
         state_file=tmp_path / "s4.json",
         now=NOW,
-        sender=lambda _: "sent",
         reset_checker=spy_checker,
     )
+    assert rep["reset_delivery"] == "bundled"
     assert [(p, a) for p, a, _ in checks] == [("claude", "main@x.com"), ("codex", "work@x.com")]
     assert all(db == db_path for _, _, db in checks)
     assert len(rep["reset_checks"]) == 2
 
-    # Checker raising must stay fail-open after alert delivery.
+    # Checker raising must stay fail-open after bundling.
     rep_err = run_alerts(
         path=db_path,
         state_file=tmp_path / "s5.json",
         now=NOW,
-        sender=lambda _: "sent",
         reset_checker=lambda *_: (_ for _ in ()).throw(RuntimeError("boom")),
     )
     assert len(rep_err["reset_checks"]) == 2
