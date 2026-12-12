@@ -70,31 +70,15 @@ function quotaFmtRawTok(n) {
 
 function quotaHoverTokenText(s, y) {
   if (!s || y == null || !(y > 0)) return '';
-  if (Number.isFinite(s.flagship_tokens_per_pct) && s.flagship_tokens_per_pct > 0) {
-    const tok = quotaFmtFlagship(y * s.flagship_tokens_per_pct, s.flagship_unit);
-    if (Number.isFinite(s.api_usd_per_pct) && s.api_usd_per_pct > 0) {
-      const apiUsd = y * s.api_usd_per_pct;
-      if (apiUsd >= 0.05) {
-        const usdTxt = apiUsd >= 10 ? `$${apiUsd.toFixed(0)}` : `$${apiUsd.toFixed(2)}`;
-        return `${tok} (~${usdTxt} API-eq)`;
-      }
-    }
-    return tok;
-  }
-  if (Number.isFinite(s.tokens_per_pct) && s.tokens_per_pct > 0) {
-    return typeof fmtTok === 'function' ? fmtTok(y * s.tokens_per_pct) : `${quotaFmtRawTok(y * s.tokens_per_pct)} tok`;
-  }
-  return '';
+  const rate = quotaModeRate(s);
+  return rate ? '≈' + quotaModeText(y * rate) : '';
 }
 
 function quotaCalibrationLine(cal) {
-  if (!cal || !Number.isFinite(cal.flagship_tokens_per_pct)) return '';
-  const tok = quotaFmtFlagship(cal.flagship_tokens_per_pct, cal.flagship_unit);
-  const api = Number.isFinite(cal.api_usd_per_pct) ? `$${cal.api_usd_per_pct.toFixed(2)} API-eq` : '';
-  const cache = Number.isFinite(cal.cache_share) ? `${Math.round(cal.cache_share * 100)}% cache` : '';
-  const burn = Number.isFinite(cal.burn_pct_sampled) ? `${Math.round(cal.burn_pct_sampled)}% burn` : '';
-  const meta = [api, cache, burn].filter(Boolean).join(' · ');
-  return `1% ≈ ${tok}${meta ? ` (${meta})` : ''}`;
+  const rate = quotaModeRate(cal);
+  if (!rate) return '';
+  const cache = Number.isFinite(cal.cache_share) ? Math.round(cal.cache_share * 100) + '% cache reads' : '';
+  return ['1% ≈ ' + quotaModeText(rate), cache].filter(Boolean).join(' · ');
 }
 
 function quotaSanityEsc(v) {

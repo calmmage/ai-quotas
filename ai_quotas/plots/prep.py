@@ -2026,12 +2026,14 @@ def daily_spend_for_vendor(
     primaries: dict[str, str | None] | None = None,
 ) -> list[dict]:
     """Last ``days`` local-day token/$ totals. Separate grain from the % chart."""
+    from .utilization import token_counts
+
     tz = local_tz()
     now_local = (now or datetime.now(tz)).astimezone(tz)
     today = now_local.date()
     start = today - timedelta(days=days - 1)
     buckets = {
-        start + timedelta(days=i): {"tokens": 0, "cost_usd": 0.0, "cost_n": 0}
+        start + timedelta(days=i): {"tokens": 0, "cost_usd": 0.0, "cost_n": 0, "cached": 0, "output": 0}
         for i in range(days)
     }
     if _spend_providers_for(vendor):
@@ -2049,6 +2051,9 @@ def daily_spend_for_vendor(
                     continue
                 if entry[2] is not None:
                     buckets[day]["tokens"] += entry[2]
+                    if entry[2] > 0:
+                        buckets[day]["cached"] += entry[5]
+                        buckets[day]["output"] += entry[6]
                 if entry[7] is not None:
                     buckets[day]["cost_usd"] += entry[7]
                     buckets[day]["cost_n"] += 1
@@ -2060,6 +2065,7 @@ def daily_spend_for_vendor(
                 "day": day.strftime("%d %b"),
                 "date": day.isoformat(),
                 "tokens": b["tokens"],
+                "counts": token_counts(b["tokens"], b["cached"], b["output"]),
                 "cost_usd": None if b["cost_n"] == 0 else round(b["cost_usd"], 4),
             }
         )
@@ -2214,7 +2220,7 @@ def calibrate_panel_tokens(
                     ]
                     if not prev_other.empty:
                         g = g[g["ts_local"] >= t_new]
-    from .utilization import calibration_rows, fable_entries, rate_spread
+    from .utilization import calibration_modes, calibration_rows, fable_entries
 
     eff_primaries = primaries if primaries is not None else df.attrs.get("primaries")
     acct, is_primary = _vendor_account_scope(vendor, eff_primaries)
@@ -2251,6 +2257,7 @@ def calibrate_panel_tokens(
     if burn_pct < 5.0 or totals["raw"] <= 0:
         return None
     raw_total = totals["raw"]
+    modes = calibration_modes(kept, is_shared)
     dom_model = max(model_weights, key=model_weights.get) if model_weights else None
     dom_share = round(model_weights[dom_model] / raw_total, 3) if dom_model and raw_total > 0 else 0.0
     dropped_out = [
@@ -2273,7 +2280,8 @@ def calibrate_panel_tokens(
         "flagship_unit": flagship_unit_for(providers[0]),
         "burn_pct_sampled": round(burn_pct, 1),
         "segments": len(kept),
-        "token_rate_spread": rate_spread(kept, raw_total / burn_pct),
+        "token_rate_spread": modes["raw"]["spread"],
+        "token_modes": modes,
         "sample_start": int(kept[0]["t0"]),
         "outliers_filtered": len(dropped_out),
         "dropped_segments": dropped_out,

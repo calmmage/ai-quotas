@@ -76,8 +76,8 @@ html:not(.night) .availability-tip { background:#ffffff; color:#1b2029; border-c
   .availability-well, .availability-tip, .panel.availability-jump-glow { transition:none; transform:none; }
   .availability-tip.open { transform:translate(-50%, 0); }
 }
-.availability-panel .usage-views {
-  display:flex; flex-wrap:wrap; align-items:center; gap:4px; padding:0; margin:0;
+.availability-panel .phead h2.usage-views {
+  width:100%; font-size:13px; display:flex; flex-wrap:wrap; align-items:center; gap:4px; padding:0; margin:0;
 }
 .usage-views [data-usage-view] {
   font:inherit; padding:4px 7px; border:0; border-radius:5px; background:none; color:inherit; cursor:pointer;
@@ -126,3 +126,10 @@ details[open] .usage-plan::before { transform:rotate(90deg); }
   .usage-columns { font-size:10px; grid-template-columns:4.2em minmax(0,1fr) 4.3em 3.8em 3.8em; }
   .usage-list small { display:block; }
 }
+.usage-views [data-token-mode] {
+  margin-inline-start:auto; max-width:100%; padding:3px 5px; min-height:25px;
+  font:550 12px system-ui,sans-serif; cursor:pointer; border:1px solid #8886;
+  border-radius:5px; color:inherit; background:var(--nav-bg);
+}
+.usage-views [data-token-mode]:hover { border-color:currentColor; }
+.usage-views [data-token-mode]:focus-visible { outline:2px solid #619de5; outline-offset:1px; }

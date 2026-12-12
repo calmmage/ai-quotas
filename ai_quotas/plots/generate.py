@@ -133,7 +133,7 @@ _SHELL_SOURCES = (
     "panel_header.js", "panel_header.css", "live_refresh.js",
     "range_nav.js", "range_nav.css", "layout.js", "layout.css", "view_mode.js",
     "stacked.js", "scaled.js", "small_plans.js", "navigation.js", "home_tiles.js", "navigation.css",
-    "availability.js", "availability.css", "sanity_alerts.js", "sanity_alerts.css",
+    "token_modes.js", "availability.js", "availability.css", "sanity_alerts.js", "sanity_alerts.css",
     "subscriptions_tab.js", "subscriptions_tab.css",
 )
 
@@ -197,7 +197,7 @@ def _shell_mapping() -> dict[str, str]:
         "__SMALL_PLANS_JS__": SMALL_PLANS_JS,
         "__NAVIGATION_JS__": NAVIGATION_JS,
         "__HOME_TILES_JS__": HOME_TILES_JS,
-        "__AVAILABILITY_JS__": _static("availability.js"),
+        "__AVAILABILITY_JS__": _static("token_modes.js") + "\n" + _static("availability.js"),
         "__AVAILABILITY_CSS__": _static("availability.css"),
         "__NAVIGATION_CSS__": NAVIGATION_CSS,
         "__SANITY_ALERTS_JS__": SANITY_ALERTS_JS,
@@ -383,7 +383,7 @@ def _reset_plot_markers(resets, credits, vendor, colors: dict, splits: dict[str,
             bits.append(fmt_delta(matched.period_before) if matched.period_before else "first")
             tok = _token_bit(matched.label)
             if tok:
-                bits.append(tok)
+                bits.append(tok + " raw")
         color = colors.get(matched.series, "#1B7A3D") if matched is not None else "#1B7A3D"
         out.append(
             _plot_marker(
@@ -395,6 +395,10 @@ def _reset_plot_markers(resets, credits, vendor, colors: dict, splits: dict[str,
                 series_color=color,
             )
         )
+
+        if matched is not None:
+            out[-1].update(token_series=matched.series, token_pct=matched.remaining_before,
+                           token_base=" · ".join(bits[:-1] if tok else bits))
 
     for r in vendor_resets:
         if id(r) in claimed:
@@ -413,7 +417,7 @@ def _reset_plot_markers(resets, credits, vendor, colors: dict, splits: dict[str,
         bits.append(f"{r.remaining_before:.0f}% leftover")
         tok = _token_bit(r.label)
         if tok:
-            bits.append(tok)
+            bits.append(tok + " raw")
         out.append(
             _plot_marker(
                 r.at,
@@ -424,6 +428,9 @@ def _reset_plot_markers(resets, credits, vendor, colors: dict, splits: dict[str,
                 series_color=colors[r.series],
             )
         )
+
+        out[-1].update(token_series=r.series, token_pct=r.used_before if bonus else r.remaining_before,
+                       token_base=" · ".join(bits[:-1] if tok else bits))
 
     for r in plan_changes:
         # An upgrade/downgrade refill: labelled as such, never money.
@@ -877,6 +884,7 @@ def _vendor_panel_payload(
                 "dim": session,
                 "window_usd": round(win_usd, 4),
                 "point_usd": point_usd,
+                "token_modes": None if session or not series_cal else series_cal["token_modes"],
                 "tokens_per_pct": None if session or series_rate is None else round(series_rate, 4),
                 "flagship_tokens_per_pct": None if session or series_cal is None else series_cal["flagship_tokens_per_pct"],
                 "api_usd_per_pct": None if session or series_cal is None else series_cal["api_usd_per_pct"],

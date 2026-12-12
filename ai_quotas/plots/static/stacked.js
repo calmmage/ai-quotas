@@ -204,7 +204,7 @@ function quotaStackedBuild({provider, title, windowName, candidates, equal = fal
       resets_at:a.series.resets_at,
       window_usd:a.price==null?null:a.price/((a.panel.subscription?.regular_allocations||720/168)+(a.panel.subscription?.included_resets||0)),
       share:a.series.share??1,
-      point_usd:[], tokens_per_pct:a.series.tokens_per_pct??null,
+      point_usd:[], token_modes:a.series.token_modes, tokens_per_pct:a.series.tokens_per_pct??null,
       flagship_tokens_per_pct:a.series.flagship_tokens_per_pct??null,
       api_usd_per_pct:a.series.api_usd_per_pct??null,
       flagship_unit:a.series.flagship_unit??null});

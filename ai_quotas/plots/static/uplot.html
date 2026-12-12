@@ -694,7 +694,7 @@ function makePlot(chart, width, height) {
         const t = hit ? hit.t : inDeadZone ? cursorT : tokenDay ? cursorT : u.data[0][idx];
         const rows = [];
         if (inDeadZone) rows.push(`<div class="mark"><b>No data · signed out</b> · ${esc(dz.reason)} · last sample ${fmtWhen(dz.start)}</div>`);
-        if (tokenDay) rows.push(`<div class="row">${esc(tokenDay.date)} · ${(tokenDay.tokens || 0).toLocaleString()} recorded tokens</div>`);
+        if (tokenDay) rows.push(`<div class="row">${esc(tokenDay.date)} · ${(tokenDay.tokens || 0).toLocaleString()} ${quotaTokenUnit()} tokens</div>`);
         if (hit) {
           rows.push(`<div class="mark"><b>${esc(hit.pill)}</b> · ${esc(hit.tooltip).replace(/\n/g, '<br>')}</div>`);
         }
@@ -911,6 +911,7 @@ function render(data) {
   quotaNavigationUpdate(data);
   if (typeof uPlot === 'undefined') { showError('chart library did not load'); return; }
   renderAvailability(grid, data.panels);
+  data = quotaTokenPanels(data);
   data = {...data, panels:quotaScalePanels(quotaStackedPanels(data), data.panels)};
   window._quotaPanels = data.panels;
   const visible = syncVisible(data.panels);

@@ -44,37 +44,52 @@ def fable_entries(entries):
     return [e for e in entries if fable(e[10])]
 
 
-def rate_spread(kept: list[dict], mean: float) -> float | None:
-    """Burn-weighted coefficient of variation in tokens per percentage point."""
-    if len(kept) < 2:
-        return None
-    variance = sum(s["delta_pct"] * (s["raw"] / s["delta_pct"] / mean - 1) ** 2 for s in kept)
-    return round(sqrt(variance / sum(s["delta_pct"] for s in kept)), 4)
+def token_counts(total: float, cached: float, output: float) -> dict[str, float]:
+    """Keep provider totals authoritative, even when components don't sum to them."""
+    return {"raw": total, "adjusted": total - cached, "weighted": total - cached + cached / 20, "output": output}
 
 
-def _confidence(cal: dict | None, shared: bool) -> str:
-    if not cal:
-        return "Unknown"
-    spread = cal["token_rate_spread"]
-    if shared or spread is None or spread > 0.4 or cal["burn_pct_sampled"] < 25:
+def _confidence(spread: float | None, intervals: int, burn: float, shared: bool) -> str:
+    if shared or spread is None or spread > 0.4 or burn < 25:
         return "Low"
-    if spread <= 0.2 and cal["segments"] >= 4 and cal["burn_pct_sampled"] >= 100:
+    if spread <= 0.2 and intervals >= 4 and burn >= 100:
         return "High"
     return "Medium"
 
 
-def _by_model(entries, start: float, end: float) -> tuple[Counter, int, int]:
+def calibration_modes(kept: list[dict], shared: bool) -> dict[str, dict]:
+    """Burn-weighted mean and coefficient of variation in the selected unit."""
+    samples = [(s["delta_pct"], token_counts(s["raw"], s["cached"], s["out"])) for s in kept]
+    burn = sum(d for d, _ in samples)
+    if burn <= 0:
+        return {}
+    modes = {}
+    for mode in samples[0][1]:
+        mean = sum(counts[mode] for _, counts in samples) / burn
+        if mean <= 0 or any(counts[mode] < 0 for _, counts in samples):
+            continue
+        variance = sum(d * (counts[mode] / d / mean - 1) ** 2 for d, counts in samples) / burn
+        spread = round(sqrt(variance), 4) if len(samples) >= 2 else None
+        modes[mode] = {
+            "rate": round(mean, 6), "spread": spread,
+            "trust": _confidence(spread, len(samples), burn, shared),
+        }
+    return modes
+
+
+def _by_model(entries, start: float, end: float) -> tuple[Counter, Counter, Counter]:
     models = Counter()
-    cached = output = 0
+    cached, output = Counter(), Counter()
     if hasattr(entries, "slices"):
         turns = ((m, t.raw, t.cached, t.output) for _, m, t in entries.slices(start, end, inclusive=True))
     else:
         turns = ((e[10], e[2], e[5], e[6]) for e in entries if start <= e[0] <= end)
     for model, tokens, reads, out in turns:
         if tokens and tokens > 0:
-            models[model or "Unknown"] += tokens
-            cached += reads
-            output += out
+            key = model or "Unknown"
+            models[key] += tokens
+            cached[key] += reads
+            output[key] += out
     return models, cached, output
 
 
@@ -129,9 +144,11 @@ def usage_summary(sub, spend, vendor, primaries, cal, *, shared: bool) -> dict |
     burn = observed_burn(rows)
     return {
         "start": int(first.timestamp()), "end": int(last.timestamp()), "days": round(days, 2),
-        "tokens": models.total(), "cached": cached, "output": output,
+        "tokens": models.total(), "cached": cached.total(), "output": output.total(),
+        "counts": token_counts(models.total(), cached.total(), output.total()),
+        "model_counts": {m: token_counts(n, cached[m], output[m]) for m, n in models.items()},
         "models": dict(models.most_common()), "shared": shared,
         "burn_pct": round(burn, 2), "utilization_pct": round(burn * 7 / days, 1),
         "full_week_tokens": round(100 * cal["tokens_per_pct"]) if cal else None,
-        "trust": _confidence(cal, shared),
+        "trust": cal["token_modes"]["raw"]["trust"] if cal else "Unknown",
     }

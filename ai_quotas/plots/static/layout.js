@@ -300,7 +300,8 @@ function quotaTokenDays(panel, start, end) {
     const t = new Date(d.date + 'T00:00:00').getTime() / 1000;
     const next = new Date(d.date + 'T00:00:00');
     next.setDate(next.getDate() + 1);
-    return { ...d, t, end: next.getTime() / 1000 };
+    const tokens = typeof quotaModeCount === 'function' ? quotaModeCount(d) : d.tokens;
+    return { ...d, tokens, t, end: next.getTime() / 1000 };
   }).filter(d => d.t < end && d.end > start);
 }
 
@@ -310,8 +311,8 @@ function quotaSpendStrip(panel, range) {
   if (!rows.some(d => d.tokens)) return '<div class="token-empty">No recorded token activity in these dates</div>';
   const max = Math.max(...rows.map(d => d.tokens || 0), 1);
   return `<div class="spend-strip" aria-label="Daily recorded token totals, scaled to the busiest visible day">` + rows.map(d =>
-    `<span title="${quotaEscape(d.date)}: ${(d.tokens || 0).toLocaleString()} recorded tokens"><i style="height:${3 + 22 * (d.tokens || 0) / max}px"></i></span>`
-  ).join('') + '<em title="Recorded tokens per calendar day. Bar heights are relative to the busiest visible day; these are not quota percentages.">Tokens / day</em></div>';
+    `<span title="${quotaEscape(d.date)}: ${(d.tokens || 0).toLocaleString()} ${quotaTokenUnit()} tokens"><i style="height:${3 + 22 * (d.tokens || 0) / max}px"></i></span>`
+  ).join('') + '<em title="Recorded tokens per calendar day. Bar heights are relative to the busiest visible day; these are not quota percentages.">${quotaTokenModes[quotaTokenMode][0]} / day</em></div>';
 }
 
 function quotaUpdateSpendStrip(c, before, range) {

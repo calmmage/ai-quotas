@@ -234,13 +234,15 @@ class Scope:
                 yield provider, model, stats
 
     def daily(self, start, end):
-        tokens = count = 0
+        tokens = count = cached = output = 0
         cost = 0.0
         for _, _, stats in self.slices(start, end):
             tokens += stats.tokens
+            cached += stats.cached
+            output += stats.output
             cost += stats.cost_usd
             count += stats.priced_turns
-        return {"tokens": tokens, "cost_usd": cost, "cost_n": count}
+        return {"tokens": tokens, "cost_usd": cost, "cost_n": count, "cached": cached, "output": output}
 
     def weekly(self, start, end):
         return sum(stats.weekly_api for _, _, stats in self.slices(start, end))

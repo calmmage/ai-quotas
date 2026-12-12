@@ -469,7 +469,7 @@ function buildFigure(p, width, height, plotHeight) {
     x: tokenDays.map(d => new Date((d.t + d.end) / 2 * 1000)),
     y: tokenDays.map(d => d.tokens || 0), width: tokenDays.map(d => (d.end - d.t) * 1000 * 0.96),
     customdata: tokenDays.map(d => d.date), marker: { color: '#8a8f98', opacity: 0.15 },
-    hovertemplate: '%{customdata}<br>%{y:,.0f} recorded tokens<extra></extra>',
+    hovertemplate: '%{customdata}<br>%{y:,.0f} ' + quotaTokenUnit() + ' tokens<extra></extra>',
   });
   const xr = xRange();
   return {
@@ -720,6 +720,7 @@ function render(data) {
   window._quotaRawData = data;
   quotaNavigationUpdate(data);
   renderAvailability(grid, data.panels);
+  data = quotaTokenPanels(data);
   data = {...data, panels:quotaScalePanels(quotaStackedPanels(data), data.panels)};
   window._quotaPanels = data.panels;
   const visible = syncVisible(data.panels);
